@@ -5,7 +5,9 @@ Exit codes: 0 success · 1 doctor found a FAIL · 2 usage, config or invalid dat
 
 Phase 1: doctor, config, fixture. Phase 2: dataset, validate, baseline.
 Phase 3: ``run start|status|list|history|trace|questions|answer|pause|resume|cancel`` —
-multi-agent runs in SCRIPTED mode (deterministic rules, no language model).
+multi-agent runs. Phase 4: ``llm check|probe`` and ``run stats``. The mode comes from the
+config: ``scripted`` (deterministic rules, no model) or ``local`` (a local Ollama model).
+Ollama is never needed for scripted mode, help, baselines or the offline tests.
 """
 
 from __future__ import annotations
@@ -86,15 +88,43 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--config", type=Path, help="TOML config file.")
         p.add_argument("--json", action="store_true", help="Machine-readable output.")
     _add_run_parser(sub)
+    _add_llm_parser(sub)
     return parser
+
+
+def _add_llm_parser(sub) -> None:
+    llm = sub.add_parser(
+        "llm",
+        help="Local-model diagnostics (local mode): check the model, probe a role.",
+        description="Loopback Ollama only. Nothing is downloaded; nothing leaves the machine.",
+    )
+    acts = llm.add_subparsers(dest="llm_command", metavar="ACTION", required=True)
+    ck = acts.add_parser(
+        "check", help="Is the configured model installed locally? Run one structured reply."
+    )
+    ck.add_argument("--config", type=Path, help="TOML config with an [ollama] model.")
+    ck.add_argument("--no-generate", action="store_true", help="Only check availability.")
+    ck.add_argument("--json", action="store_true")
+    pr = acts.add_parser(
+        "probe",
+        help="Dry run: what would ROLE decide on a run's current state? Not recorded.",
+    )
+    pr.add_argument("run_id")
+    pr.add_argument(
+        "--role", required=True, choices=["supervisor", "auditor", "designer", "reviewer"]
+    )
+    pr.add_argument("--config", type=Path, help="TOML config with an [ollama] model.")
+    pr.add_argument("--runs-dir", type=Path, help="Override the runs directory.")
+    pr.add_argument("--json", action="store_true")
 
 
 def _add_run_parser(sub) -> None:
     run = sub.add_parser(
         "run",
-        help="Multi-agent runs (scripted mode): start, inspect, pause, resume, cancel.",
-        description="All agent decisions in this phase come from deterministic scripted "
-        "policies. No language model is called.",
+        help="Multi-agent runs: start, inspect, pause, resume, cancel.",
+        description="The config's mode decides who makes agent decisions: 'scripted' "
+        "(deterministic rules, no model) or 'local' (a local Ollama model). Every run records "
+        "its mode; a run never switches mode.",
     )
     acts = run.add_subparsers(dest="run_command", metavar="ACTION", required=True)
 
@@ -109,6 +139,12 @@ def _add_run_parser(sub) -> None:
     st.add_argument("--data", type=Path, required=True)
     st.add_argument("--task", type=Path, required=True)
     st.add_argument("--run-id", help="Explicit run id (default: timestamp-dataset-sha).")
+    st.add_argument(
+        "--corrupt-first-reply",
+        choices=["designer", "reviewer", "supervisor", "auditor"],
+        help="DEMO ONLY (local mode): corrupt this role's first model reply so the engine "
+        "rejects it and the model must repair it. Labelled CONTROLLED in the report.",
+    )
     common(st, with_id=False)
     for p in (st, rs := acts.add_parser("resume", help="Continue a paused or crashed run.")):
         p.add_argument("--steps", type=int, help="Pause after N steps in this session.")
@@ -126,6 +162,7 @@ def _add_run_parser(sub) -> None:
         ("pause", "Pause before the next step."),
         ("cancel", "Cancel the run (terminal)."),
         ("report", "Rebuild and print report.md from the run database."),
+        ("stats", "Decision attempts, tokens, latency and validity (local mode)."),
     ):
         common(acts.add_parser(name, help=text))
     tr = acts.add_parser("trace", help="Event timeline: actor -> recipient, action, evidence.")
@@ -176,19 +213,23 @@ def _print_state(config, run_id: str, as_json: bool) -> int:
     if as_json:
         print(json.dumps(st, indent=2))
     else:
-        print(f"run {st['run_id']} [{st['mode']} mode: deterministic rules, no LLM]")
+        print(f"run {st['run_id']} [{mode_label(st)}]")
         print(
             f"  status {st['status']}  stage {st['stage']}  next {st['next_actor']}  "
             f"task spec v{st['task_spec_version']}"
         )
         if st["termination_reason"]:
             print(f"  stopped: {st['termination_reason']} — {st['termination_detail']}")
+        if st.get("pause_reason"):
+            print(f"  paused because: {st['pause_reason']}")
         b = st["budget"]
         print(
             f"  decisions {b['decisions']}  candidate trials {b['candidate_trials']}  "
             f"invalid {b['invalid_decisions']}  revisions {b['revision_requests']}  "
             f"escalations {b['escalations']}  active {b['active_seconds']:.1f}s"
         )
+        if st["mode"] == "local":
+            print(f"  tokens reported {b['tokens_reported']}/{b['token_limit']}")
         print(
             f"  trials {st['trials']}  stale {st['stale_trials']}  "
             f"open questions {st['open_questions']}"
@@ -198,6 +239,78 @@ def _print_state(config, run_id: str, as_json: bool) -> int:
     return EXIT_CLARIFY if st["status"] == "WAITING_FOR_HUMAN" else EXIT_OK
 
 
+def mode_label(st: dict) -> str:
+    if st["mode"] == "local":
+        return f"local mode: decisions by local model {st.get('model') or '?'} via Ollama"
+    return "scripted mode: deterministic rules, no LLM"
+
+
+def _llm_command(args) -> int:
+    from experimentlab.llm import diagnostics
+
+    if args.llm_command == "check":
+        config = load_config(args.config)
+        out = diagnostics.check(config, generate=not args.no_generate)
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            m = out.get("model") or {}
+            print(
+                f"endpoint {out.get('base_url')}  model {(out.get('settings') or {}).get('model')}"
+            )
+            if m:
+                print(
+                    f"  installed locally: {m.get('model')} digest {str(m.get('digest'))[:12]} "
+                    f"{m.get('parameter_size')} {m.get('quantization')} "
+                    f"({m.get('size_bytes', 0) / 1e9:.2f} GB); Ollama {m.get('ollama_version')}"
+                )
+            if "smoke" in out:
+                sm = out["smoke"]
+                print(
+                    f"  structured reply: valid_json={sm.get('valid_json')} "
+                    f"schema_valid={sm.get('schema_valid')} sum_correct={sm.get('sum_correct')}"
+                )
+                print(
+                    f"  wall {sm.get('wall_ms')} ms, load {sm.get('load_ms')} ms, prompt tokens "
+                    f"{sm.get('prompt_tokens')}, output tokens {sm.get('output_tokens')} "
+                    f"({sm.get('output_tokens_per_s')} tok/s); loaded: {sm.get('loaded')}"
+                )
+            if not out.get("ok"):
+                print(f"  NOT USABLE ({out.get('category')}): {out.get('detail')}")
+            else:
+                print("  OK")
+        return EXIT_OK if out.get("ok") else EXIT_FAIL
+    config = _run_config(args)
+    out = diagnostics.probe(config, args.run_id, args.role)
+    print(json.dumps(out, indent=2) if args.json else _probe_text(out))
+    return EXIT_OK if str(out.get("outcome", "")).startswith("valid") else EXIT_FAIL
+
+
+def _probe_text(out: dict) -> str:
+    inf = out.get("inference") or {}
+    lines = [
+        f"DRY RUN (not recorded): role {out['role']} on run {out['run_id']}",
+        f"  outcome: {out.get('outcome')}" + (f" — {out['detail']}" if out.get("detail") else ""),
+    ]
+    if inf:
+        lines.append(
+            f"  model {inf.get('model')} prompt {inf.get('prompt_version')} "
+            f"({inf.get('prompt_hash')}); actions offered {inf.get('actions_offered')}"
+        )
+        lines.append(
+            f"  wall {inf.get('wall_ms')} ms, prompt tokens {inf.get('prompt_tokens')} "
+            f"(estimated {inf.get('context_tokens_est')}), output tokens {inf.get('output_tokens')}"
+        )
+    if out.get("decision"):
+        d = out["decision"]
+        target = d.get("message_type") or (d.get("tool_call") or {}).get("tool")
+        lines.append(f"  decision: {d['kind']} {target} -> {d.get('recipient') or 'tools'}")
+        lines.append(f"  summary: {d['summary']}")
+        lines.append(f"  evidence: {d['evidence']}")
+        lines.append(f"  payload: {json.dumps(d.get('payload') or d.get('tool_call'))[:400]}")
+    return "\n".join(lines)
+
+
 def _run_command(args) -> int:
     from experimentlab.orchestration import service as runs
     from experimentlab.orchestration.report import build_report, history_rows, trace_lines
@@ -205,6 +318,13 @@ def _run_command(args) -> int:
     config = _run_config(args)
     cmd = args.run_command
     if cmd == "start":
+        policies = None
+        if args.corrupt_first_reply:
+            if config.mode != "local":
+                raise runs.RunError("--corrupt-first-reply needs a local-mode config")
+            from experimentlab.llm.policy import local_policies
+
+            policies = local_policies(config, corrupt_role=args.corrupt_first_reply)
         run_id, _ = runs.start_run(
             args.data,
             args.task,
@@ -212,6 +332,7 @@ def _run_command(args) -> int:
             run_id=args.run_id,
             max_steps=args.steps,
             faults=_faults(args),
+            policies=policies,
         )
         return _print_state(config, run_id, args.json)
     if cmd == "resume":
@@ -251,6 +372,11 @@ def _run_command(args) -> int:
         return EXIT_OK
     if cmd == "report":
         print(build_report(store))
+        return EXIT_OK
+    if cmd == "stats":
+        from experimentlab.llm.diagnostics import run_stats
+
+        print(json.dumps(run_stats(store), indent=2))
         return EXIT_OK
     if cmd == "questions":
         qs = runs.pending_questions(config, args.run_id)
@@ -338,6 +464,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "run":
             return _run_command(args)
+
+        if args.command == "llm":
+            return _llm_command(args)
 
         if args.command in ("validate", "baseline"):
             config = load_config(args.config)

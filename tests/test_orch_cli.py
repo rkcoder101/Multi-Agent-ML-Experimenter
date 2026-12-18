@@ -105,7 +105,9 @@ def open_store_at(runs, run_id):
     return open_store(validate_config({"runs_dir": str(runs)}), run_id)
 
 
-def test_run_help_states_scripted_mode(capsys):
+def test_run_help_states_both_modes(capsys):
     with contextlib.suppress(SystemExit):
         main(["run", "--help"])
-    assert "deterministic scripted" in capsys.readouterr().out
+    out = " ".join(capsys.readouterr().out.split())
+    assert "'scripted' (deterministic rules, no model)" in out
+    assert "'local' (a local Ollama model)" in out

@@ -44,6 +44,11 @@ class Thresholds:
     imbalance_share: float = 0.4  # minority share below this prefers class weighting
     reserve_decisions: int = 7  # decisions needed to run one more cycle + final review
 
+    @classmethod
+    def from_config(cls, cfg) -> Thresholds:
+        """Build from ``AppConfig.scripted_policy`` (validated TOML ``[scripted_policy]``)."""
+        return cls(**cfg.model_dump())
+
 
 def _message(recipient, mtype, payload, summary, evidence=(), memory=None) -> AgentDecision:
     return AgentDecision(

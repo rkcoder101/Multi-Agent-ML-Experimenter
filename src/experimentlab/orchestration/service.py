@@ -23,7 +23,7 @@ from experimentlab.hashing import canonical_json
 from experimentlab.orchestration.context import FingerprintMismatch
 from experimentlab.orchestration.contracts import CHOICES_BY_CODE, BudgetState, RunState
 from experimentlab.orchestration.engine import Faults, Orchestrator, spec_sha
-from experimentlab.orchestration.policies import Policy, scripted_policies
+from experimentlab.orchestration.policies import Policy, Thresholds, scripted_policies
 from experimentlab.orchestration.report import write_report
 from experimentlab.orchestration.state import TERMINAL, RunStatus, Stage
 from experimentlab.orchestration.store import RunStore
@@ -64,9 +64,43 @@ def _write_spec_file(directory: Path, version: int, spec: TaskSpec) -> Path:
     return path
 
 
+def make_policies(config: AppConfig) -> dict[str, Policy]:
+    """The policies for the configured mode. There is no fallback between modes."""
+    if config.mode == "scripted":
+        return scripted_policies(Thresholds.from_config(config.scripted_policy))
+    from experimentlab.llm.policy import local_policies  # only imported in local mode
+
+    return local_policies(config)
+
+
+def check_policies(config: AppConfig, policies: dict[str, Policy]) -> dict | None:
+    """Refuse a mode/policy mismatch (a scripted run is never labelled local, or vice
+    versa) and, in local mode, confirm the model is installed and local before any budget is
+    spent. Returns the model description recorded with the run."""
+    kinds = {getattr(p, "kind", "scripted") for p in policies.values()}
+    if kinds != {config.mode}:
+        raise RunError(f"config mode is {config.mode!r} but the policies are {sorted(kinds)}")
+    if config.mode != "local":
+        return None
+    from experimentlab.llm.policy import preflight
+    from experimentlab.orchestration.errors import PolicyUnavailable
+
+    try:
+        return preflight(policies)
+    except PolicyUnavailable as exc:
+        raise RunError(
+            f"local model not usable ({exc.category}): {exc.detail}. Nothing was started; "
+            "check `experimentlab llm check` and `ollama list`."
+        ) from None
+
+
 def _engine(store, config, data_path, policies=None, **kw) -> Orchestrator:
     return Orchestrator(
-        store, policies or scripted_policies(), config=config, data_path=data_path, **kw
+        store,
+        policies if policies is not None else make_policies(config),
+        config=config,
+        data_path=data_path,
+        **kw,
     )
 
 
@@ -92,6 +126,9 @@ def start_run(
 ) -> tuple[str, RunState]:
     spec = load_task_spec(task_path)
     ds = load_csv(data_path, config.data)  # fingerprint + limits before anything is created
+    if policies is None:
+        policies = make_policies(config)
+    model_info = check_policies(config, policies)  # local mode: model must be usable now
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     run_id = run_id or f"{stamp}-{spec.dataset_name}-{ds.fingerprint[:8]}"
     directory = run_dir(config, run_id)
@@ -99,6 +136,7 @@ def start_run(
     b = config.budget
     state = RunState(
         run_id=run_id,
+        mode=config.mode,
         status=RunStatus.CREATED.value,
         stage=Stage.SUPERVISING.value,
         next_actor="supervisor",
@@ -106,6 +144,9 @@ def start_run(
             decisions_limit=b.decision_calls,
             candidate_trials_limit=b.candidate_trials,
             wall_time_limit=float(b.wall_time_seconds),
+            invalid_limit=b.invalid_decisions,
+            max_hops_without_progress=b.max_hops_without_progress,
+            token_limit=config.ollama.max_total_tokens if config.mode == "local" else None,
         ),
     )
     cfg = _config_json(config)
@@ -122,15 +163,17 @@ def start_run(
         store.add_event(
             "run_created",
             "engine",
-            f"run created (scripted mode) for {spec.dataset_name}",
+            f"run created ({config.mode} mode) for {spec.dataset_name}",
             {
-                "mode": "scripted",
+                "mode": config.mode,
+                "model": model_info,
+                "scripted_policy": config.scripted_policy.model_dump()
+                if config.mode == "scripted"
+                else None,
                 "dataset_file": Path(data_path).name,
                 "dataset_sha256": ds.fingerprint,
                 "config_sha256": _sha(cfg),
-                "policies": {
-                    r: getattr(p, "name", "?") for r, p in (policies or scripted_policies()).items()
-                },
+                "policies": {r: getattr(p, "name", "?") for r, p in policies.items()},
             },
             budget=state.budget,
         )
@@ -178,6 +221,9 @@ def resume_run(
         raise RunError(f"library versions changed since the run started: {changed}")
     run_config = stored_config(store)
     run_config = run_config.model_copy(update={"runs_dir": config.runs_dir})
+    if policies is None:
+        policies = make_policies(run_config)  # the run's own mode; never switched on resume
+    check_policies(run_config, policies)
     try:
         engine = _engine(store, run_config, row["data_path"], policies, faults=faults, **engine_kw)
         result = engine.run(max_steps)
@@ -321,15 +367,19 @@ def run_status(config: AppConfig, run_id: str) -> dict:
     s = store.load_state()
     b = s.budget
     trials = store.trials(include_stale=True)
+    created = store.events(("run_created",))
+    model = (created[0]["payload"].get("model") or {}) if created else {}
     return {
         "run_id": s.run_id,
         "mode": s.mode,
+        "model": model.get("model"),
         "status": s.status,
         "stage": s.stage,
         "next_actor": s.next_actor,
         "task_spec_version": s.task_spec_version,
         "termination_reason": s.termination_reason,
         "termination_detail": s.termination_detail,
+        "pause_reason": s.pause_reason,
         "budget": {
             "decisions": f"{b.decisions_used}/{b.decisions_limit}",
             "candidate_trials": f"{b.candidate_trials_used}/{b.candidate_trials_limit}",
@@ -337,6 +387,8 @@ def run_status(config: AppConfig, run_id: str) -> dict:
             "revision_requests": b.revision_requests,
             "escalations": b.escalations,
             "active_seconds": b.active_seconds,
+            "tokens_reported": b.tokens_used,
+            "token_limit": b.token_limit,
         },
         "trials": {
             st: sum(t["status"] == st for t in trials)

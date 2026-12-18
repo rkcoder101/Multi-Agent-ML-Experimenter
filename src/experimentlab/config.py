@@ -11,6 +11,7 @@ Design rules enforced here (see docs/design.md):
 from __future__ import annotations
 
 import ipaddress
+import re
 import tomllib
 from pathlib import Path
 from typing import Literal
@@ -21,6 +22,16 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 Mode = Literal["scripted", "local"]
 
 _LOOPBACK_NAMES = {"localhost"}
+
+
+# A plain local model tag: name[:tag], no registry host, namespace or path.
+LOCAL_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-]*(:[A-Za-z0-9._\-]+)?")
+
+
+def is_cloud_tag(model: str) -> bool:
+    """Cloud-hosted Ollama models carry 'cloud' in the tag (e.g. 'x:20b-cloud')."""
+    tag = model.split(":", 1)[1] if ":" in model else ""
+    return "cloud" in tag.lower() or model.lower().endswith("-cloud")
 
 
 class ConfigError(ValueError):
@@ -51,6 +62,24 @@ class BudgetConfig(_Strict):
     decision_calls: int = Field(24, ge=1, le=200, description="Cap on agent decisions.")
     repairs_per_decision: int = Field(1, ge=0, le=1)
     wall_time_seconds: int = Field(1800, ge=10, le=86_400)
+    # Mandatory engine safety constraints (apply to every policy, scripted or LLM).
+    invalid_decisions: int = Field(3, ge=1, le=20, description="Invalid decisions before FAILED.")
+    max_hops_without_progress: int = Field(12, ge=4, le=100)
+    max_revisions_per_lineage: int = Field(2, ge=0, le=5)
+
+
+class ScriptedPolicyConfig(_Strict):
+    """Heuristics of the deterministic scripted policies only. They are *not* safety
+    constraints: the engine enforces budgets and permissions regardless of these values."""
+
+    min_delta: float = Field(0.005, ge=0.0, le=0.5, description="Smallest improvement that counts.")
+    var_threshold: float = Field(0.03, gt=0.0, le=0.5, description="Fold sd that is 'high'.")
+    patience: int = Field(
+        2, ge=1, le=20, description="Non-improving candidates before a stop review."
+    )
+    max_revisions: int = Field(2, ge=0, le=5, description="Revision requests before escalation.")
+    imbalance_share: float = Field(0.4, gt=0.0, le=0.5)
+    reserve_decisions: int = Field(7, ge=1, le=50, description="Decisions kept for a final review.")
 
 
 class DataLimits(_Strict):
@@ -81,13 +110,38 @@ class TrainingConfig(_Strict):
     n_jobs: int = Field(1, ge=1, le=2, description="Random forest workers; BLAS stays at 1.")
 
 
+_KEEP_ALIVE = re.compile(r"^(-1|0|\d{1,5}(s|m|h)?)$")
+
+
 class OllamaConfig(_Strict):
-    """Local inference settings. Only used in ``local`` mode (Phase 4)."""
+    """Local inference settings. Only used in ``local`` mode.
+
+    One model serves all four roles, called sequentially. Temperature 0 and a fixed seed make
+    outputs *more* repeatable, not guaranteed identical.
+    """
 
     base_url: str = "http://127.0.0.1:11434"
     model: str | None = None
-    timeout_seconds: float = Field(120.0, gt=0, le=600)
-    temperature: float = Field(0.1, ge=0.0, le=1.0)
+    timeout_seconds: float = Field(120.0, gt=0, le=600, description="Per-request read timeout.")
+    connect_timeout_seconds: float = Field(5.0, gt=0, le=60)
+    temperature: float = Field(0.0, ge=0.0, le=1.0)
+    seed: int | None = Field(42, ge=0, le=2**31 - 1)
+    num_ctx: int = Field(4096, ge=1024, le=32_768, description="Context window (tokens).")
+    num_predict: int = Field(400, ge=64, le=4096, description="Max output tokens per request.")
+    keep_alive: str = Field("10m", description="How long Ollama keeps the model loaded.")
+    max_total_tokens: int = Field(
+        250_000, ge=1_000, le=10_000_000, description="Cumulative prompt+output tokens per run."
+    )
+    record_responses: bool = Field(
+        False, description="Store raw model responses in the run database (debug only)."
+    )
+
+    @field_validator("keep_alive")
+    @classmethod
+    def _keep_alive(cls, value: str) -> str:
+        if not _KEEP_ALIVE.match(value):
+            raise ValueError("keep_alive must look like '10m', '300', '1h', '0' or '-1'")
+        return value
 
     @field_validator("base_url")
     @classmethod
@@ -114,9 +168,13 @@ class OllamaConfig(_Strict):
         value = value.strip()
         if not value:
             raise ValueError("model must not be empty")
-        tag = value.split(":", 1)[1] if ":" in value else ""
-        if "cloud" in tag.lower() or value.lower().endswith("-cloud"):
+        if is_cloud_tag(value):
             raise ValueError(f"cloud model tag {value!r} is not allowed; use a local model")
+        if not LOCAL_TAG.fullmatch(value):
+            raise ValueError(
+                f"model {value!r} must be a plain local tag such as 'qwen2.5:7b' "
+                "(no registry host, namespace or path)"
+            )
         return value
 
 
@@ -128,11 +186,12 @@ class AppConfig(_Strict):
     data: DataLimits = DataLimits()
     training: TrainingConfig = TrainingConfig()
     ollama: OllamaConfig = OllamaConfig()
+    scripted_policy: ScriptedPolicyConfig = ScriptedPolicyConfig()
 
     @model_validator(mode="after")
     def _local_mode_needs_model(self) -> AppConfig:
         if self.mode == "local" and self.ollama.model is None:
-            raise ValueError("mode='local' requires ollama.model (e.g. 'qwen3:4b')")
+            raise ValueError("mode='local' requires ollama.model (e.g. 'qwen2.5:7b')")
         return self
 
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -39,6 +40,7 @@ from experimentlab.orchestration.contracts import (
     AgentMessage,
     RunState,
 )
+from experimentlab.orchestration.errors import ContextOverflow, InvalidDecision, PolicyUnavailable
 from experimentlab.orchestration.policies import Policy
 from experimentlab.orchestration.state import (
     STAGE_OF_ACTOR,
@@ -51,13 +53,11 @@ from experimentlab.orchestration.state import (
 )
 from experimentlab.orchestration.store import RunStore
 from experimentlab.orchestration.tools import ToolEnv, ToolError, ToolRegistry, default_registry
-from experimentlab.orchestration.views import _audit_clear, build_observation
+from experimentlab.orchestration.views import _audit_clear, build_observation, scan_done
 from experimentlab.training.candidates import BASELINES
 from experimentlab.training.cv import cross_validate_spec, trial_key
 
 _SPEC = TypeAdapter(ExperimentSpec)
-
-MAX_REVISIONS_PER_LINEAGE = 2
 
 # Reasons only the engine may record; a policy claiming them is rejected.
 ENGINE_ONLY_REASONS = frozenset(
@@ -68,6 +68,8 @@ ENGINE_ONLY_REASONS = frozenset(
         "repeated_invalid_decisions",
         "task_not_eligible",
         "no_progress",
+        "context_overflow",
+        "token_budget_exhausted",
     }
 )
 FAILED_REASONS = frozenset(
@@ -77,12 +79,21 @@ FAILED_REASONS = frozenset(
         "task_not_eligible",
         "no_progress",
         "max_steps_reached",
+        "context_overflow",
     }
 )
 
 
 class DecisionRejected(ValueError):
-    """A decision failed validation; nothing was executed."""
+    """A decision failed engine validation; nothing was executed.
+
+    ``category`` is ``unauthorized`` (role, tool, routing or stage not allowed: level 4) or
+    ``semantic_invalid`` (ids, evidence, budgets, duplicates, state: level 3).
+    """
+
+    def __init__(self, message: str, category: str = "semantic_invalid"):
+        super().__init__(message)
+        self.category = category
 
 
 class SimulatedCrash(BaseException):
@@ -220,6 +231,7 @@ class Orchestrator:
                 self._set_status(RunStatus.VALIDATING, "validating task and data")
             elif self.state.status == RunStatus.PAUSED:
                 self.store.set_flag("pause_requested", False)
+                self._save(pause_reason="")
                 self._set_status(RunStatus.RUNNING, "resumed")
             elif self.state.status == RunStatus.RUNNING:  # no live owner: previous process died
                 self._event(
@@ -293,6 +305,14 @@ class Orchestrator:
                 )
             if ctx.plan is not None and ctx.plan.plan_id != self.state.feature_plan_id:
                 self._change_plan(ctx)
+            for aid in self.store.interrupt_reserved_attempts():
+                self._event(
+                    "decision_interrupted",
+                    "engine",
+                    f"decision attempt {aid} was reserved but never finished (crash during the "
+                    "policy call); it stays counted against the decision budget",
+                    {"attempt_id": aid},
+                )
             for t in self.store.reserved_trials():
                 eid = self._event(
                     "trial_interrupted",
@@ -375,42 +395,94 @@ class Orchestrator:
 
     # ================================================================= agent turn
     def _agent_turn(self, ctx: RunContext) -> None:
+        """One decision turn: up to 1 + repairs policy calls.
+
+        Each call is (1) reserved and charged in a short committed transaction, (2) made with
+        no database lock held (an LLM call can take many seconds), (3) validated and applied
+        or rejected in a second short transaction. A crash between (1) and (3) leaves a
+        ``reserved`` attempt that is marked ``interrupted`` on resume and stays counted.
+        """
         role = self.state.next_actor
         policy = self.policies[role]
         pending = self.state.pending_message_id
         inbox = (self.message(pending),) if pending else ()
         error: str | None = None
-        with self.store.tx():
-            for attempt in range(1 + self.config.budget.repairs_per_decision):
-                if self.state.budget.decisions_remaining <= 0:
-                    break
-                obs = build_observation(role, ctx, self.store, self.state, inbox, error)
-                self._budget(decisions_used=self.state.budget.decisions_used + 1)
-                decision = None
-                try:
-                    decision = policy.decide(obs)
-                    if not isinstance(decision, AgentDecision):
-                        decision = AgentDecision.model_validate(decision)
-                    checked = self._validate(role, decision, ctx, inbox)
-                except (DecisionRejected, ValidationError, InvalidTransition) as exc:
-                    error = _short(exc)
-                except Exception as exc:  # a broken policy is an invalid decision
-                    error = f"policy error {type(exc).__name__}: {_short(exc)}"
-                else:
-                    self._apply(role, decision, checked, ctx, pending)
+        for attempt in range(1 + self.config.budget.repairs_per_decision):
+            b = self.state.budget
+            if b.decisions_remaining <= 0:
+                return  # the main loop records decision_budget_exhausted
+            if b.token_limit is not None and b.tokens_used >= b.token_limit:
+                self.terminate("token_budget_exhausted", f"{b.tokens_used} tokens reported")
+                return
+            with self.store.tx():  # (1) reserve before calling
+                aid = self.store.reserve_attempt(
+                    role, pending, attempt, getattr(policy, "name", type(policy).__name__)
+                )
+                self._budget(decisions_used=b.decisions_used + 1)
+            obs = build_observation(role, ctx, self.store, self.state, inbox, error)
+            decision, outcome, category = None, None, None
+            if hasattr(policy, "last_inference"):
+                policy.last_inference = None
+            try:  # (2) no transaction is open here
+                decision = policy.decide(obs)
+                if not isinstance(decision, AgentDecision):
+                    decision = AgentDecision.model_validate(decision)
+            except PolicyUnavailable as exc:
+                self._policy_unavailable(aid, role, policy, exc, pending)
+                return
+            except InvalidDecision as exc:
+                outcome, category, error = exc.category, exc.category, exc.detail
+            except ValidationError as exc:
+                outcome, category, error = "schema_invalid", "schema_invalid", _short(exc)
+            except Exception as exc:  # a broken policy is an invalid decision, never a crash
+                outcome, category = "policy_error", type(exc).__name__
+                error = f"policy error {type(exc).__name__}: {_short(exc)}"
+            inference = getattr(policy, "last_inference", None)
+            with self.store.tx():  # (3) validate + apply, or record the rejection
+                if outcome is None:
+                    try:
+                        checked = self._validate(role, decision, ctx, inbox)
+                    except DecisionRejected as exc:
+                        outcome, category, error = exc.category, exc.category, _short(exc)
+                    except InvalidTransition as exc:
+                        outcome, category, error = "unauthorized", "unauthorized", _short(exc)
+                self._count_tokens(inference)
+                if outcome is None:
+                    event_id = self._apply(role, decision, checked, ctx, pending)
+                    self.store.finish_attempt(
+                        aid,
+                        "accepted",
+                        inference=inference,
+                        action=_action_label(decision),
+                        evidence=decision.evidence,
+                        decision_event_id=event_id,
+                        response_text=_raw(inference, self.config),
+                    )
                     return
+                self.store.finish_attempt(
+                    aid,
+                    outcome,
+                    category=category,
+                    feedback=error,
+                    inference=inference,
+                    action=_action_label(decision) if decision else None,
+                    evidence=decision.evidence if decision else (),
+                    response_text=_raw(inference, self.config),
+                )
                 self._event(
                     "decision_rejected",
                     role,
                     error,
                     {
                         "attempt": attempt,
+                        "attempt_id": aid,
+                        "category": category,
                         "policy": getattr(policy, "name", "?"),
                         "decision": decision.model_dump(mode="json") if decision else None,
                     },
                     parent_id=pending,
                 )
-            # no valid decision after the allowed repair(s)
+        with self.store.tx():  # no valid decision after the allowed repair(s)
             invalid = self.state.budget.invalid_decisions + 1
             self._budget(invalid_decisions=invalid)
             if invalid >= self.state.budget.invalid_limit:
@@ -430,40 +502,94 @@ class Orchestrator:
             )
             self._route("supervisor", eid)
 
+    def _count_tokens(self, inference: dict | None) -> None:
+        if not inference:
+            return
+        used = sum(inference.get(k) or 0 for k in ("prompt_tokens", "output_tokens"))
+        if used:
+            self._budget(tokens_used=self.state.budget.tokens_used + used)
+
+    def _policy_unavailable(self, aid, role, policy, exc: PolicyUnavailable, pending) -> None:
+        """Transport/model failure: never retried in a loop, never replaced by another policy."""
+        inference = getattr(policy, "last_inference", None)
+        with self.store.tx():
+            self._count_tokens(inference)
+            outcome = "context_overflow" if isinstance(exc, ContextOverflow) else "transport_error"
+            self.store.finish_attempt(
+                aid, outcome, category=exc.category, feedback=exc.detail, inference=inference
+            )
+            self._event(
+                "inference_failed",
+                role,
+                f"{role}: {exc.category}: {exc.detail}"[:300],
+                {
+                    "attempt_id": aid,
+                    "category": exc.category,
+                    "policy": getattr(policy, "name", "?"),
+                },
+                parent_id=pending,
+            )
+            if isinstance(exc, ContextOverflow):
+                self.terminate("context_overflow", exc.detail)
+                return
+            reason = f"inference unavailable ({exc.category}): {exc.detail}"[:300]
+            self._save(pause_reason=reason)
+            self._set_status(RunStatus.PAUSED, f"paused: {reason}")
+
     # ----------------------------------------------------------------- validation
     def _validate(self, role: str, d: AgentDecision, ctx: RunContext, inbox) -> dict:
         for ev in d.evidence:
             if not self.store.evidence_exists(ev):
                 raise DecisionRejected(f"evidence id {ev!r} does not exist in this run")
         if d.kind == "tool":
-            return self._validate_tool(role, d)
+            return self._validate_tool(role, d, inbox)
         return self._validate_message(role, d, ctx, inbox)
 
-    def _validate_tool(self, role: str, d: AgentDecision) -> dict:
+    def _validate_tool(self, role: str, d: AgentDecision, inbox=()) -> dict:
         name = d.tool_call.tool
         tool = self.registry.get(name)
         if tool is None:
-            raise DecisionRejected(f"unknown tool {name!r}; allowed: {self.registry.allowed(role)}")
+            raise DecisionRejected(
+                f"unknown tool {name!r}; allowed: {self.registry.allowed(role)}", "unauthorized"
+            )
         if role not in tool.roles:
-            raise DecisionRejected(f"role {role} is not permitted to call {name}")
+            raise DecisionRejected(f"role {role} is not permitted to call {name}", "unauthorized")
         if tool.gated:
-            raise DecisionRejected(f"{name} is gated: it runs only after a reviewer approval")
+            raise DecisionRejected(
+                f"{name} is gated: it runs only after a reviewer approval", "unauthorized"
+            )
         try:
             args = tool.input_model.model_validate(d.tool_call.arguments)
         except ValidationError as exc:
             raise DecisionRejected(f"invalid arguments for {name}: {_short(exc)}") from None
-        return {"tool": tool, "args": args.model_dump(mode="json")}
+        args_json = args.model_dump(mode="json")
+        turn = inbox[-1].message_id if inbox else None
+        for e in self.store.events(("tool_call",)):  # read-only tools are deterministic
+            if (
+                e["actor"] == role
+                and e["parent_id"] == turn
+                and e["payload"].get("tool") == name
+                and e["payload"].get("arguments") == args_json
+            ):
+                raise DecisionRejected(
+                    f"repeated tool call: {name}({canonical_json(args_json)}) was already made "
+                    f"this turn ({e['event_id']}); its result is unchanged, so choose a "
+                    "different action"
+                )
+        return {"tool": tool, "args": args_json}
 
     def _validate_message(self, role: str, d: AgentDecision, ctx: RunContext, inbox) -> dict:
         mtype, to = d.message_type, d.recipient
         rule = MESSAGE_RULES.get(mtype)
         if rule is None:
-            raise DecisionRejected(f"agents cannot send {mtype!r} messages")
+            raise DecisionRejected(f"agents cannot send {mtype!r} messages", "unauthorized")
         senders, recipients = rule
         if role not in senders:
-            raise DecisionRejected(f"{role} may not send {mtype}")
+            raise DecisionRejected(f"{role} may not send {mtype}", "unauthorized")
         if to not in recipients:
-            raise DecisionRejected(f"{mtype} must go to {sorted(recipients)}, not {to}")
+            raise DecisionRejected(
+                f"{mtype} must go to {sorted(recipients)}, not {to}", "unauthorized"
+            )
         try:
             payload = PAYLOAD_MODELS[mtype].model_validate(d.payload)
         except ValidationError as exc:
@@ -500,8 +626,10 @@ class Orchestrator:
             current = {f["finding_id"]: f for f in self.store.findings(ctx.spec_version)}
             for q in payload.questions:
                 f = current.get(q.finding_id)
-                if f is None or f["severity"] != "clarify":
-                    raise DecisionRejected(f"{q.finding_id} is not an open clarify finding")
+                if f is None or f["severity"] not in ("clarify", "warning"):
+                    raise DecisionRejected(f"{q.finding_id} is not a finding of this spec version")
+                if not CHOICES_BY_CODE.get(f["code"]):
+                    raise DecisionRejected(f"{f['code']} has no human choices to offer")
                 bad = set(q.choices) - set(CHOICES_BY_CODE.get(f["code"], ()))
                 if bad:
                     raise DecisionRejected(f"choices {sorted(bad)} not allowed for {f['code']}")
@@ -538,7 +666,9 @@ class Orchestrator:
             prop = self.store.proposal(payload.proposal_id)
             if prop is None or prop["status"] != "pending":
                 raise DecisionRejected(f"{payload.proposal_id} is not pending review")
-            if mtype == "revision_request" and prop["revision"] >= MAX_REVISIONS_PER_LINEAGE:
+            if mtype == "revision_request" and (
+                prop["revision"] >= self.config.budget.max_revisions_per_lineage
+            ):
                 raise DecisionRejected("revision limit reached for this lineage; reject instead")
         elif mtype == "review_result":
             if not (
@@ -572,30 +702,27 @@ class Orchestrator:
             raise DecisionRejected(f"{trial_id} is not a completed trial of the current plan")
 
     def _scanned(self, version: int) -> bool:
-        return any(
-            e["payload"].get("tool") == "scan_data_risks"
-            and e["payload"].get("ok")
-            and e["payload"].get("spec_version") == version
-            for e in self.store.events(("tool_result",))
-        )
+        return scan_done(self.store, version)
 
     # ----------------------------------------------------------------- apply
-    def _apply(self, role: str, d: AgentDecision, checked: dict, ctx: RunContext, pending) -> None:
+    def _apply(self, role: str, d: AgentDecision, checked: dict, ctx: RunContext, pending) -> str:
+        """Execute a validated decision; returns the id of the event that records it."""
         hops = self.state.budget.hops_without_progress + 1
         self._budget(hops_without_progress=hops)
         memory = self.store.memory(role)
         if d.kind == "tool":
-            self._apply_tool(role, d, checked, ctx, pending, memory)
+            event_id = self._apply_tool(role, d, checked, ctx, pending, memory)
         else:
-            self._apply_message(role, d, checked, ctx, pending, memory)
+            event_id = self._apply_message(role, d, checked, ctx, pending, memory)
         if (
             self.state.status == RunStatus.RUNNING
             and self.state.budget.hops_without_progress
             >= self.state.budget.max_hops_without_progress
         ):
             self.terminate("no_progress", f"{hops} agent hops without a trial or audit result")
+        return event_id
 
-    def _apply_tool(self, role, d, checked, ctx, pending, memory) -> None:
+    def _apply_tool(self, role, d, checked, ctx, pending, memory) -> str:
         tool, args = checked["tool"], checked["args"]
         call_id = self._event(
             "tool_call",
@@ -637,8 +764,9 @@ class Orchestrator:
             "event_id": result_id,
         }
         self.store.save_memory(role, memory)
+        return call_id
 
-    def _apply_message(self, role, d, checked, ctx, pending, memory) -> None:
+    def _apply_message(self, role, d, checked, ctx, pending, memory) -> str:
         mtype, to = d.message_type, d.recipient
         payload = dict(checked["payload"])
         if mtype == "findings":
@@ -669,7 +797,7 @@ class Orchestrator:
         elif mtype == "approval":
             self.store.set_proposal_status(payload["proposal_id"], "approved", review)
             self._route("engine", eid)
-            return
+            return eid
         elif mtype == "revision_request":
             self.store.set_proposal_status(payload["proposal_id"], "revision_requested", review)
             self._budget(revision_requests=self.state.budget.revision_requests + 1)
@@ -686,11 +814,12 @@ class Orchestrator:
             self._set_status(
                 RunStatus.WAITING_FOR_HUMAN, f"waiting for answer to {payload['request_id']}"
             )
-            return
+            return eid
         elif mtype == "completion":
             self.terminate(payload["reason"], d.summary, payload.get("best_trial"))
-            return
+            return eid
         self._route(to, eid)
+        return eid
 
     # ================================================================= gated training
     def _execute_approved(self, ctx: RunContext) -> None:
@@ -768,9 +897,13 @@ class Orchestrator:
 # ===================================================================== helpers
 
 
+_DOC_LINK = re.compile(r"\s*For further information visit \S+")
+
+
 def _short(exc: BaseException) -> str:
-    text = str(exc).replace("\n", " ")
-    return text[:300]
+    """One-line error text for feedback; drops Pydantic's documentation links."""
+    text = _DOC_LINK.sub("", str(exc))
+    return " ".join(text.split())[:300]
 
 
 def _score(r: TrialResult) -> str:
@@ -793,3 +926,14 @@ def _result_payload(trial_id: str, proposal_id: str | None, r: TrialResult) -> d
         "failure_reason": r.failure_reason,
         "n_excluded_features": n_excluded,
     }
+
+
+def _action_label(d: AgentDecision) -> str:
+    return f"tool:{d.tool_call.tool}" if d.kind == "tool" else f"{d.message_type}->{d.recipient}"
+
+
+def _raw(inference: dict | None, config: AppConfig) -> str | None:
+    """Raw model text is stored only when explicitly enabled (debugging)."""
+    if not inference or not config.ollama.record_responses:
+        return None
+    return inference.get("response_text")

@@ -1,0 +1,8 @@
+# Scripted mode: deterministic decision rules, fully offline (no Ollama needed).
+mode = "scripted"
+seed = 42
+runs_dir = "runs"
+
+[budget]
+candidate_trials = 6
+decision_calls = 24

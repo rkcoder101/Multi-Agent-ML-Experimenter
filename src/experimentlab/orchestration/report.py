@@ -18,6 +18,36 @@ SCRIPTED_NOTE = (
 )
 
 
+def mode_note(store: RunStore) -> str:
+    """How decisions were made in this run. Read from the run's own records only."""
+    s = store.load_state()
+    created = store.events(("run_created",))
+    info = (created[0]["payload"].get("model") or {}) if created else {}
+    if s.mode != "local":
+        return SCRIPTED_NOTE
+    if info.get("provider") != "ollama":
+        return (
+            f"Mode: **local, MOCKED provider** (`{info.get('provider')}`). Decisions came from a "
+            "test double, not a language model. This is not an LLM evaluation."
+        )
+    policies = (created[0]["payload"].get("policies") or {}) if created else {}
+    version = next(iter(policies.values()), "?")
+    controlled = (
+        f" **CONTROLLED SCENARIO:** fault injection `{info['fault_injection']}`; the corrupted "
+        "attempt is marked `fault_injected` in the attempt records."
+        if info.get("fault_injection")
+        else ""
+    )
+    return (
+        f"Mode: **local**. Agent decisions were made by the local model "
+        f"`{info.get('model')}` (digest `{str(info.get('digest'))[:12]}`, "
+        f"{info.get('parameter_size')} {info.get('quantization')}) through Ollama "
+        f"{info.get('ollama_version')} on loopback, policy `{version.split('/')[0]}`. Every "
+        "decision was validated by the deterministic engine before anything executed; "
+        "training, scores and budgets are engine code." + controlled
+    )
+
+
 def _fmt(x: float | None) -> str:
     return "—" if x is None else f"{x:.3f}"
 
@@ -101,7 +131,7 @@ def build_report(store: RunStore) -> str:
     lines = [
         f"# ExperimentLab run {s.run_id}",
         "",
-        SCRIPTED_NOTE,
+        mode_note(store),
         "",
         f"- Status: **{s.status}** — termination reason `{s.termination_reason}`",
         f"- Detail: {s.termination_detail or '—'}",
@@ -123,6 +153,18 @@ def build_report(store: RunStore) -> str:
         f"| revision requests | {b.revision_requests} | — |",
         f"| escalations (rejections) | {b.escalations} | — |",
         f"| active seconds | {b.active_seconds:.1f} | {b.wall_time_limit:.0f} |",
+    ]
+    if b.token_limit is not None:
+        lines.append(f"| tokens reported by the model | {b.tokens_used} | {b.token_limit} |")
+    counts = {
+        st: sum(t["status"] == st for t in store.trials(include_stale=True) if not t["is_baseline"])
+        for st in ("completed", "failed", "interrupted")
+    }
+    lines += [
+        "",
+        f"Candidate attempts: {counts['completed']} completed, {counts['failed']} failed, "
+        f"{counts['interrupted']} interrupted (an interrupted attempt still counts against the "
+        "candidate budget).",
         "",
         "## Task spec versions and human decisions",
         "",
@@ -190,6 +232,28 @@ def build_report(store: RunStore) -> str:
             f"{_spec_text(p['payload']['spec'])} | "
             f"{p['payload']['rationale']} | {p['status']} | {review} |"
         )
+    if s.mode == "local":
+        from experimentlab.llm.diagnostics import run_stats
+
+        st = run_stats(store)
+        lines += [
+            "",
+            "## Inference (decision attempts)",
+            "",
+            f"- Attempts: {st['attempts']} (= decisions used {st['decisions_used']}); "
+            f"outcomes {json.dumps(st['outcomes'], sort_keys=True)}",
+            f"- First-attempt valid: {st['first_attempt_valid']}; repairs succeeded: "
+            f"{st['repairs_succeeded']}; invalid rate {st['invalid_rate']}",
+            f"- Tokens reported: prompt {st['prompt_tokens_reported']}, output "
+            f"{st['output_tokens_reported']} ({st['attempts_without_token_counts']} attempts "
+            "without reported counts; never estimated)",
+            f"- Latency per call: mean {st['latency_ms_mean']} ms, median "
+            f"{st['latency_ms_median']} ms; total inference {st['inference_seconds_total']} s",
+            "- Calls by role: "
+            + ", ".join(
+                f"{r} {v['accepted']}/{v['calls']} accepted" for r, v in st["by_role"].items()
+            ),
+        ]
     final = [e for e in store.events(("run_terminated",))]
     if final:
         lines += [

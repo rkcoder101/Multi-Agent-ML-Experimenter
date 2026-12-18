@@ -1,8 +1,9 @@
 # ExperimentLab design (Phase 1 plan)
 
-Status: **plan**. Implemented so far: Phase 1 (config, TaskSpec, fixture, doctor, CLI) and
-Phase 2 (data validation, sealed splits, in-fold pipelines, baselines; see §10).
-Everything marked *(planned, Phase N)* is a design intent, not code.
+Status: Phases 1–4 implemented: config, TaskSpec, fixture, doctor and CLI (Phase 1); data
+validation, sealed splits, in-fold pipelines and baselines (Phase 2, §10); the multi-agent
+engine with scripted policies (Phase 3, §11); local-LLM policies through Ollama (Phase 4,
+§12). Everything marked *(planned, Phase N)* is a design intent, not code.
 
 ## 1. Scope
 
@@ -23,9 +24,13 @@ tasks are refused with guidance *(planned, Phase 2)*.
 | Public or synthetic data during development | Sending datasets anywhere |
 
 Enforced in code today: `OllamaConfig` rejects non-loopback hosts, `https`, credentials,
-URL paths and `*cloud*` tags (`src/experimentlab/config.py`); the doctor probe disables
-proxies and refuses redirects (`src/experimentlab/doctor.py`). Internet is needed only
-for `uv sync` and (Phase 4) model weights.
+URL paths, `*cloud*` tags and registry/namespace prefixes (`src/experimentlab/config.py`);
+the doctor probe disables proxies and refuses redirects (`src/experimentlab/doctor.py`).
+The inference client re-checks all of this on every request, requires every resolved
+address to be loopback, connects to the resolved IP, never reads proxy variables, never
+follows redirects and only uses a model already listed locally with real weights
+(`src/experimentlab/llm/client.py`). Nothing in the app calls `/api/pull`. Internet is
+needed only for `uv sync` and for downloading model weights, which is a manual step.
 
 ## 3. Message flow *(original plan; implemented form in §11)*
 
@@ -57,8 +62,8 @@ splits, permissions and budgets stay in deterministic code. The holdout sits beh
 finalization service that no agent can call *(Phase 5)*.
 
 Decision interface (implemented in Phase 3 as `Policy.decide(observation) -> AgentDecision`,
-one policy object per role): scripted policies now; a local Ollama policy in Phase 4
-(JSON-schema structured output via `/api/chat`, `stream: false`). No silent fallback.
+one policy object per role): scripted policies, and since Phase 4 `LocalLLMPolicy`
+(JSON-schema structured output via `/api/chat`, `stream: false`; §12). No silent fallback.
 
 ## 4. Module plan
 
@@ -73,7 +78,7 @@ one policy object per role): scripted policies now; a local Ollama policy in Pha
 | `finalize.py`, `service.py`, `hashing.py` | 2 ✅ | Sealed holdout service, shared CLI/UI service, stable ids |
 | `orchestration/` (state, contracts, store, context, tools, views, engine, service, report) | 3A ✅ | State machines, typed tools, SQLite events/checkpoints, budgets, resume |
 | `orchestration/` (roles, policies) | 3B ✅ | Four roles, scripted policies, feedback loops, human pause |
-| `llm/ollama.py` | 4 | Loopback adapter, schema validation, repair |
+| `llm/` (client, provider, prompts, actions, context, policy, diagnostics) | 4 ✅ | Loopback Ollama client, versioned prompts, per-situation schemas, bounded context, LocalLLMPolicy |
 | `finalize/`, `export/`, `ui/` | 5 | Selection, holdout once, export, Streamlit |
 | `benchmark/` | 6 | Protocol, three strategies, tables |
 
@@ -86,7 +91,7 @@ one policy object per role): scripted policies now; a local Ollama policy in Pha
 - Install exactly: `uv sync --frozen` (fails rather than silently re-resolving).
 - Add a dependency only in the phase that needs it: `uv add <pkg>` then commit `uv.lock`.
   scikit-learn/joblib arrive in Phase 2, Streamlit in Phase 5. No HTTP client library:
-  stdlib `urllib` is enough for a loopback probe; reconsider in Phase 4.
+  the Phase 4 inference client uses stdlib `http.client` (no proxy support, no redirects).
 
 ## 6. Test strategy
 
@@ -97,8 +102,8 @@ one policy object per role): scripted policies now; a local Ollama policy in Pha
 | CLI | `main(argv)` in-process; exit codes 0/1/2/3 | Phase 1–2 ✅ |
 | Network safety | Local redirecting HTTP server; closed loopback port; non-loopback refusal with no traffic | Phase 1 ✅ |
 | ML correctness | Split disjointness, fit-in-fold transforms (spy + canary), deterministic reruns, mutation-checked | Phase 2 ✅ |
-| Orchestration | Fault injection + resume; trace assertions on event logs | Phase 3 |
-| LLM adapter | Mocked malformed JSON / invented evidence / timeout; separate `live` marker, not run by default | Phase 4 |
+| Orchestration | Fault injection + resume; trace assertions on event logs | Phase 3 ✅ |
+| LLM adapter | Fake provider through the real engine (malformed JSON, invented evidence, timeouts, overflow, crash during inference); loopback test server for the client; live checks are separate CLI commands, not tests | Phase 4 ✅ |
 | Lint | `ruff check` + `ruff format --check` | Phase 1 ✅ |
 
 ## 7. First demos
@@ -299,7 +304,7 @@ timeout, task_not_eligible, unrecoverable_failure, user_cancelled.
   feature plan marks older-plan trials `stale` and abandons their open proposals.
 - Baselines run once per feature plan, only after the audit of the current spec is clear.
 
-### Scripted rules (thresholds in `Thresholds`)
+### Scripted rules (thresholds in `Thresholds`, set by `[scripted_policy]` in TOML)
 
 `min_delta` 0.005, `var_threshold` 0.03 (fold sd), `patience` 2 non-improving candidates,
 `max_revisions` 2 per lineage, `imbalance_share` 0.4, `reserve_decisions` 7. The reviewer
@@ -309,3 +314,146 @@ claim is within fold noise of the baseline; escalates (rejection) after the revi
 Results review: paired per-fold comparison of best candidate versus logistic baseline →
 `improvement_not_supported`, `high_variance` (asks to reduce variance) or `recommend_stop`.
 No rule refers to dataset names or known scores (tested).
+
+## 12. Phase 4 local-LLM decisions (implemented)
+
+The engine, tools, permissions, state machines, persistence, training and budgets are the
+Phase 3 code. Phase 4 adds a second implementation of the same `Policy` interface.
+
+### Layers (one decision)
+
+```
+AgentObservation (views.py: role-filtered, no holdout)
+   │  llm/actions.py   situation_for(): action menu for this role *now* (engine
+   │                   preconditions only), flat JSON schema, Pydantic mirror
+   │  llm/context.py   build_turn_context(): bounded, sanitised user message + evidence ids
+   │  llm/prompts.py   static, versioned system prompt for the role
+   ▼
+LocalLLMPolicy.decide ── provider.chat(messages, schema) ──▶ Ollama /api/chat (loopback)
+   │  levels 1–2: JSON syntax, then schema (types, enums, required fields)  → InvalidDecision
+   │  option.build(): chosen action → AgentDecision
+   ▼
+Orchestrator._agent_turn
+   │  levels 3–4: evidence ids exist, bounds, duplicates, budgets, transitions (semantic);
+   │              role, tool, routing, gating (authorization)               → DecisionRejected
+   ▼
+apply (events, tools, gated training) — unchanged from Phase 3
+```
+
+Model communication (`client.py`, `provider.py`), prompt construction (`prompts.py`),
+context preparation (`context.py`), parsing and menus (`actions.py`), policy
+(`policy.py`), engine validation and tool execution (`engine.py`) are separate modules.
+The engine does not import anything from `llm/`; scripted mode never imports it (tested).
+
+### Interface changes from Phase 3
+
+- A policy may raise `InvalidDecision` (repairable), `PolicyUnavailable` (run pauses) or
+  `ContextOverflow` (run fails) from `orchestration/errors.py`.
+- A policy may expose `last_inference` (metadata for the attempt record), `kind`
+  (`scripted` or `local`; the service refuses a run whose policies do not match the
+  configured mode) and `preflight()`.
+- `RunState` gained `mode` and `pause_reason`; `BudgetState` gained `tokens_used` and
+  `token_limit`; new termination reasons `context_overflow` and `token_budget_exhausted`.
+- Engine rejections carry a category (`semantic_invalid` or `unauthorized`).
+- The auditor view gained `scan_done` and the column catalogue (`columns`: opaque id,
+  dtype, development-row statistics); the designer view shows the spec of its proposals.
+- Scripted thresholds moved to `[scripted_policy]`; engine safety limits
+  (`invalid_decisions`, `max_hops_without_progress`, `max_revisions_per_lineage`) moved to
+  `[budget]`. Defaults are unchanged and the scripted routes are identical (tested).
+
+### Action menus
+
+Each role gets only actions whose engine preconditions hold this turn; the menu never ranks
+or recommends.
+
+| Role | Actions (when offered) |
+| --- | --- |
+| Supervisor | `delegate_audit` (audit not clear), `delegate_design` (clear audit, data ready, trials left), `request_results_review` (a candidate completed), `compare_trials` (≥2 completed), `stop` with reasons that are true now |
+| Auditor | `scan_data_risks` (not yet run for this spec version), `inspect_profile`, `ask_human` (blocking findings, or warnings before any human answer), `report_clear` (no blocking finding), `report_failure` |
+| Designer | `propose` (family, bounded hyperparameters, hypothesis, rationale, success criterion, `builds_on`), `report_no_experiment` |
+| Reviewer | for a proposal: `approve`, `request_revision` (revision headroom left), `reject`; for a results review: `review_result`; `compare_trials` |
+
+Deterministic glue, recorded in `policy_notes`: `revision_of` is filled from the revision
+request being answered; `ask_human` always includes every blocking finding; `report_clear`
+cites all current findings. Protocol rule: the supervisor's judgement stop
+`insufficient_improvement` is offered only in reply to a reviewer `review_result`; budget
+stops are offered whenever they are true.
+
+The JSON schema is flat, with every property required and nullable, so the model writes a
+fixed order (action, fields, summary, evidence). Evidence and trial-id fields are
+enumerations of ids shown in the turn message, so an invented id fails at the schema level
+and the engine re-checks existence anyway. Hyperparameter bounds appear in the schema for
+guidance but are enforced by the engine (`ExperimentSpec`), so out-of-range values are
+level-3 rejections with feedback.
+
+### Context and privacy
+
+- Columns are `C001`… in file order (`TARGET` for the label); the mapping lives in
+  `RunContext.columns`. Prompts never contain column names, category values, class labels,
+  file or dataset names, or task-spec free text. The view's `objective` string (which
+  names the target) is not used.
+- Finding details are reduced to numbers and flags; all-row (pre-split) details were already
+  withheld by `tools._agent_finding`. Training failure reasons are reduced to their error
+  code.
+- Text written by other agents (guidance, hypotheses, reasons) is shown as quoted JSON. The
+  system prompt says such text is information, not instructions.
+- Budget: `num_ctx − num_predict − system prompt − 64` tokens (estimate: characters ÷ 3).
+  If over budget, trial history, proposal history and the column table are reduced in
+  stages; the header, budgets, the message being answered, repair feedback, the action menu
+  and an engine-computed comparison line are always kept. If even that does not fit, the run
+  fails with `context_overflow` before any model call. Reductions are recorded per attempt.
+- Each call starts from the current run state only: no conversation history, no memory
+  shared between runs, no embeddings.
+
+### Accounting, transactions and in-flight inference
+
+One authoritative ledger: the `decision_attempts` table (schema v2, additive migration via
+`PRAGMA user_version`). For every policy call:
+
+1. short transaction: reserve an attempt row and increment `decisions_used`;
+2. the model call, with **no** transaction open (WAL mode; `run status` and other readers
+   work during inference, and another connection can even take a write lock);
+3. short transaction: validate and apply, or record the rejection; finish the attempt
+   row with outcome, category, feedback, metadata and reported tokens.
+
+Invariant (tested after every scenario): `decisions_used == count(decision_attempts)`.
+
+- Pause or cancel requested during inference: the flag is read after the current call
+  finishes and its decision is applied (no call is abandoned half-way).
+- Process killed during inference: the attempt stays `reserved`; on resume it becomes
+  `interrupted` with a `decision_interrupted` event and stays counted. The turn is retried
+  from the same pending message, so no tool executes twice.
+- Transport failure (service down, timeout, HTTP error, model missing): the attempt is
+  `transport_error`, an `inference_failed` event is written, and the run is **PAUSED** with
+  `pause_reason`. Nothing is retried automatically and no scripted decision is substituted.
+  `run resume` re-runs the preflight first.
+- Output problems (`invalid_json`, `empty_response`, `truncated_response`,
+  `schema_invalid`) and engine rejections (`semantic_invalid`, `unauthorized`) get one
+  repair attempt with sanitised feedback. After that the turn counts one invalid decision
+  and control returns to the supervisor; at `invalid_decisions` the run fails with
+  `repeated_invalid_decisions`.
+- An identical read-only tool call repeated within one turn is rejected (live finding,
+  below). Training failures stay separate from inference failures (trial status `failed`).
+- Tokens: only counts reported by Ollama are added (`tokens_used`); missing counts stay
+  null and are never estimated. Exceeding `ollama.max_total_tokens` ends the run with
+  `token_budget_exhausted`.
+
+### Observability
+
+Per attempt (`decision_attempts.inference_json`): provider, model, digest, prompt version
+and hash, schema version and hash, options (temperature, seed, num_ctx, num_predict),
+keep_alive, actions offered, context estimate, reduction level, context hash,
+start/finish timestamps, wall/load/prompt-eval/eval/total durations, prompt/output
+tokens, done_reason, chosen action and policy notes. Raw prompts are never stored. Raw
+responses are stored only with `ollama.record_responses = true`. `run stats` and the
+report summarise calls per role, outcomes, first-attempt validity, repairs, invalid rate,
+tokens, mean/median latency and tool success.
+
+### Prompt revisions (live findings)
+
+| Version | Change | Evidence |
+| --- | --- | --- |
+| p4-v1 | first live version | `runs/phase4-smoke-1` |
+| p4-v2 | engine-computed comparison line (best candidate vs logistic baseline: difference, larger fold sd, per-fold differences) | supervisor stated 0.6603 > 0.6616 when stopping |
+| p4-v3 | "mention only ids you were shown"; `insufficient_improvement` stop only after a `review_result` | designer named a not-yet-existing "T03"; supervisor stopped twice after one candidate without review (`phase4-C-churn`) |
+| p4-v4 | turn message says a shown comparison is already done; engine rejects identical tool calls within a turn | supervisor repeated `compare_trials(T03,T02)` six times (`phase4-C2-churn`) |

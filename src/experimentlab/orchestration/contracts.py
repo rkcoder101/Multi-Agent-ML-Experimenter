@@ -48,6 +48,8 @@ TerminationReason = Literal[
     "task_not_eligible",
     "unrecoverable_failure",
     "user_cancelled",
+    "context_overflow",
+    "token_budget_exhausted",
 ]
 
 RequestedChange = Literal["simpler", "reduce_variance", "controlled_comparison", "different_family"]
@@ -228,6 +230,8 @@ class BudgetState(_Rec):
     allocation_remaining: int = 0
     active_seconds: float = 0.0
     wall_time_limit: float
+    tokens_used: int = 0  # prompt + output tokens *reported* by the model (never estimated)
+    token_limit: int | None = None  # local mode only
 
     @property
     def decisions_remaining(self) -> int:
@@ -240,7 +244,7 @@ class BudgetState(_Rec):
 
 class RunState(_Rec):
     run_id: str
-    mode: Literal["scripted"] = "scripted"
+    mode: Literal["scripted", "local"] = "scripted"
     status: str
     stage: str
     next_actor: str
@@ -249,6 +253,7 @@ class RunState(_Rec):
     feature_plan_id: str | None = None
     termination_reason: TerminationReason | None = None
     termination_detail: str = ""
+    pause_reason: str = ""  # why the run is PAUSED (e.g. inference unavailable)
     budget: BudgetState
 
 

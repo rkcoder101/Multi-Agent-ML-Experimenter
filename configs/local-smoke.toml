@@ -1,0 +1,17 @@
+# Small-budget local smoke test (a few minutes on a 4 GiB GPU laptop).
+mode = "local"
+seed = 42
+runs_dir = "runs"
+
+[budget]
+candidate_trials = 2
+decision_calls = 14
+repairs_per_decision = 1
+wall_time_seconds = 900
+
+[ollama]
+model = "qwen2.5:7b"
+timeout_seconds = 120
+num_ctx = 4096
+num_predict = 400
+max_total_tokens = 120000

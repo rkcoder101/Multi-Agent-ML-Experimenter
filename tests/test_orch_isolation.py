@@ -86,6 +86,8 @@ def test_views_are_role_specific(tmp_path, config, fixture_csv):
         "findings",
         "setup_error",
         "answered_requests",
+        "scan_done",
+        "columns",
     }
     assert keys["designer"] == common | {
         "dev_rows",

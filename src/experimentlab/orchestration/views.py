@@ -42,6 +42,16 @@ def _audit_clear(store: RunStore, spec_version: int) -> bool:
     return False
 
 
+def scan_done(store: RunStore, spec_version: int) -> bool:
+    """True once scan_data_risks succeeded for this task-spec version."""
+    return any(
+        e["payload"].get("tool") == "scan_data_risks"
+        and e["payload"].get("ok")
+        and e["payload"].get("spec_version") == spec_version
+        for e in store.events(("tool_result",))
+    )
+
+
 def build_observation(
     role: str,
     ctx: RunContext,
@@ -74,6 +84,8 @@ def build_observation(
             "confirmed_features": list(ctx.spec.confirmed_features),
             "findings": [_agent_finding(f) for f in store.findings(ctx.spec_version)],
             "setup_error": ctx.setup_error.code if ctx.setup_error else None,
+            "scan_done": scan_done(store, ctx.spec_version),
+            "columns": [dict(c) for c in ctx.columns],
             "answered_requests": [
                 {"request_id": r["request_id"], "answers": r["answers"]}
                 for r in store.human_requests("answered")
@@ -95,6 +107,7 @@ def build_observation(
                     "spec_id": p["spec_id"],
                     "status": p["status"],
                     "rationale": p["payload"]["rationale"],
+                    "spec": p["payload"]["spec"],
                 }
                 for p in store.proposals(plan_id)
             ],

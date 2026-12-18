@@ -40,6 +40,11 @@ class RunContext:
     profile: DatasetProfile | None = None
     dev_issues: list[ValidationIssue] = field(default_factory=list)
     setup_error: ValidationIssue | None = None
+    columns: list[dict] = field(default_factory=list)  # name -> opaque id + dev-row stats
+
+    @property
+    def column_ids(self) -> dict[str, str]:
+        return {c["name"]: c["column_id"] for c in self.columns}
 
     @property
     def ready(self) -> bool:
@@ -62,6 +67,7 @@ def build_context(
         )
     eligibility = check_eligibility(ds, spec, config.data)
     ctx = RunContext(config, spec, spec_version, ds.fingerprint, eligibility)
+    ctx.columns = _column_catalog(ds.frame, spec)
     if eligibility.status != "ok":
         return ctx  # row-level questions or errors must be resolved before any split
 
@@ -84,4 +90,27 @@ def build_context(
     ctx.dev, ctx.plan = dev, plan
     ctx.profile = profile_development(dev, plan)
     ctx.dev_issues = audit_columns(dev.X, spec, config.data)
+    by_name = {c.name: c for c in ctx.profile.columns}
+    for c in ctx.columns:  # statistics from development rows only, never all rows
+        p = by_name.get(c["name"])
+        if p is not None:
+            c.update(role=p.role, missing_fraction=p.missing_fraction, n_unique=p.n_unique)
     return ctx
+
+
+def _column_catalog(frame, spec: TaskSpec) -> list[dict]:
+    """Opaque ids for every column (C001, C002, ... in file order; the target is TARGET).
+
+    Real names stay in application code and in human-facing output; LLM prompts only ever
+    see the ids. Before the split no per-column statistics are attached (they would include
+    holdout rows); after it, ``build_context`` adds development-row statistics.
+    """
+    out, i = [], 0
+    for name in frame.columns:
+        if name == spec.target_column:
+            out.append({"name": name, "column_id": "TARGET", "dtype": "target"})
+            continue
+        i += 1
+        kind = "numeric" if frame[name].dtype.kind in "biuf" else "categorical"
+        out.append({"name": name, "column_id": f"C{i:03d}", "dtype": kind})
+    return out

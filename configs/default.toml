@@ -9,6 +9,10 @@ cv_folds = 3
 decision_calls = 24
 repairs_per_decision = 1   # at most one repair per malformed decision
 wall_time_seconds = 1800
+# engine safety constraints (apply to every policy)
+invalid_decisions = 3          # invalid decisions (after repair) before the run FAILS
+max_hops_without_progress = 12 # agent turns without a trial or audit result
+max_revisions_per_lineage = 2  # hard cap on reviewer revision requests per proposal lineage
 
 [data]                     # resource limits; exceeding any is a hard error
 max_file_mb = 50.0
@@ -24,8 +28,23 @@ min_minority_count = 20
 holdout_fraction = 0.2     # sealed stratified holdout (never scored before Phase 5)
 n_jobs = 1                 # 1-2; random-forest workers only, BLAS pinned to 1 thread
 
-[ollama]
-base_url = "http://127.0.0.1:11434"   # loopback only
-# model = "qwen3:4b"                  # required when mode = "local"; chosen in Phase 4
-timeout_seconds = 120
-temperature = 0.1
+[ollama]                   # used only when mode = "local"
+base_url = "http://127.0.0.1:11434"   # loopback only; proxies and redirects are refused
+# model = "qwen2.5:7b"                # required when mode = "local"; must be installed locally
+timeout_seconds = 120      # per-request read timeout
+connect_timeout_seconds = 5
+temperature = 0.0          # more repeatable, not guaranteed identical
+seed = 42
+num_ctx = 4096             # context window (tokens)
+num_predict = 400          # max output tokens per request
+keep_alive = "10m"         # one shared model stays loaded between sequential calls
+max_total_tokens = 250000  # cumulative prompt + output tokens per run
+record_responses = false   # store raw model responses (debug only)
+
+[scripted_policy]          # heuristics of the deterministic scripted policies only
+min_delta = 0.005          # smallest mean macro-F1 gain that counts as an improvement
+var_threshold = 0.03       # fold standard deviation considered "high variance"
+patience = 2               # non-improving candidates before asking for a stop review
+max_revisions = 2          # revision requests before the reviewer escalates
+imbalance_share = 0.4      # minority share below which class weighting is preferred
+reserve_decisions = 7      # decisions kept back for one more cycle plus a final review

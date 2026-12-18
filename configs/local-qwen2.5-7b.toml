@@ -1,0 +1,21 @@
+# Local mode: all four agents decide through one locally installed Ollama model.
+# Requires: Ollama on 127.0.0.1:11434 and `ollama list` showing qwen2.5:7b.
+mode = "local"
+seed = 42
+runs_dir = "runs"
+
+[budget]
+candidate_trials = 6
+decision_calls = 24        # every inference call (including repairs) counts
+repairs_per_decision = 1
+wall_time_seconds = 1800
+
+[ollama]
+model = "qwen2.5:7b"
+timeout_seconds = 120
+temperature = 0.0
+seed = 42
+num_ctx = 4096
+num_predict = 400
+keep_alive = "10m"
+max_total_tokens = 250000

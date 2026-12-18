@@ -115,13 +115,42 @@ CREATE TABLE IF NOT EXISTS memory (
 );
 """
 
+# Schema v2 (Phase 4): additive only, so Phase 3 databases open unchanged and are migrated
+# in place by CREATE TABLE IF NOT EXISTS. ``PRAGMA user_version`` records the version.
+SCHEMA_V2 = """
+CREATE TABLE IF NOT EXISTS decision_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    role TEXT NOT NULL,
+    turn_message_id TEXT,
+    attempt_no INTEGER NOT NULL,
+    policy TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('reserved','finished','interrupted')),
+    outcome TEXT,
+    failure_category TEXT,
+    feedback TEXT,
+    reserved_utc TEXT NOT NULL,
+    finished_utc TEXT,
+    inference_json TEXT,
+    prompt_tokens INTEGER,
+    output_tokens INTEGER,
+    latency_ms REAL,
+    action TEXT,
+    evidence_json TEXT,
+    decision_event_id TEXT,
+    response_text TEXT
+);
+"""
+SCHEMA_VERSION = 2
+
 PREFIX_TABLE = {
     "E": ("events", "event_id"),
     "T": ("trials", "trial_id"),
     "P": ("proposals", "proposal_id"),
     "F": ("findings", "finding_id"),
     "H": ("human_requests", "request_id"),
+    "A": ("decision_attempts", "attempt_id"),
 }
+EVIDENCE_PREFIXES = ("E", "T", "P", "F", "H")  # decision attempts are bookkeeping, not evidence
 
 
 def utc_now() -> str:
@@ -138,7 +167,18 @@ class RunStore:
         self.conn = sqlite3.connect(self.path, isolation_level=None, timeout=10)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
+        # WAL lets `run status` read while the engine writes; writes stay short.
+        self.conn.execute("PRAGMA journal_mode = WAL")
         self._depth = 0
+        if self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run'"
+        ).fetchone():
+            self._migrate()
+
+    def _migrate(self) -> None:
+        if self.conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+            self.conn.executescript(SCHEMA_V2)
+            self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @classmethod
     def create(cls, path: Path) -> RunStore:
@@ -147,6 +187,7 @@ class RunStore:
             raise FileExistsError(f"run database already exists: {path}")
         store = cls(path)
         store.conn.executescript(SCHEMA)
+        store._migrate()
         return store
 
     def close(self) -> None:
@@ -230,13 +271,13 @@ class RunStore:
     def next_id(self, prefix: str) -> str:
         table, _col = PREFIX_TABLE[prefix]
         n = self._x(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-        width = 4 if prefix == "E" else 2
+        width = 4 if prefix in ("E", "A") else 2
         return f"{prefix}{n + 1:0{width}d}"
 
     def evidence_exists(self, evidence_id: str) -> bool:
-        spec = PREFIX_TABLE.get(evidence_id[:1])
-        if spec is None:
+        if evidence_id[:1] not in EVIDENCE_PREFIXES:
             return False
+        spec = PREFIX_TABLE[evidence_id[:1]]
         table, col = spec
         return (
             self._x(f"SELECT 1 FROM {table} WHERE {col} = ?", (evidence_id,)).fetchone() is not None
@@ -477,3 +518,77 @@ class RunStore:
             "excluded.memory_json",
             (role, dumps(memory)),
         )
+
+    # -------------------------------------------------------------- decision attempts
+    def reserve_attempt(self, role: str, turn_message_id, attempt_no: int, policy: str) -> str:
+        """Persist one policy call *before* it is made. Paired with ``decisions_used + 1``
+        in the same transaction: this table is the authoritative decision accounting."""
+        aid = self.next_id("A")
+        self._x(
+            "INSERT INTO decision_attempts (attempt_id, role, turn_message_id, attempt_no, policy,"
+            " status, reserved_utc) VALUES (?,?,?,?,?,'reserved',?)",
+            (aid, role, turn_message_id, attempt_no, policy, utc_now()),
+        )
+        return aid
+
+    def finish_attempt(
+        self,
+        attempt_id: str,
+        outcome: str,
+        *,
+        category: str | None = None,
+        feedback: str | None = None,
+        inference: dict | None = None,
+        action: str | None = None,
+        evidence: tuple[str, ...] = (),
+        decision_event_id: str | None = None,
+        response_text: str | None = None,
+    ) -> None:
+        # Raw model text is stored only in the response_text column, and only when the
+        # caller passes it (record_responses); it never rides along inside inference_json.
+        inf = {k: v for k, v in (inference or {}).items() if k != "response_text"}
+        self._x(
+            "UPDATE decision_attempts SET status='finished', outcome=?, failure_category=?, "
+            "feedback=?, finished_utc=?, inference_json=?, prompt_tokens=?, output_tokens=?, "
+            "latency_ms=?, action=?, evidence_json=?, decision_event_id=?, response_text=? "
+            "WHERE attempt_id=? AND status='reserved'",
+            (
+                outcome,
+                category,
+                (feedback or "")[:500] or None,
+                utc_now(),
+                dumps(inf) if inf else None,
+                inf.get("prompt_tokens"),
+                inf.get("output_tokens"),
+                inf.get("wall_ms"),
+                action,
+                dumps(list(evidence)),
+                decision_event_id,
+                response_text,
+                attempt_id,
+            ),
+        )
+
+    def interrupt_reserved_attempts(self) -> list[str]:
+        ids = [
+            r[0]
+            for r in self._x(
+                "SELECT attempt_id FROM decision_attempts WHERE status='reserved'"
+            ).fetchall()
+        ]
+        self._x(
+            "UPDATE decision_attempts SET status='interrupted', outcome='interrupted', "
+            "finished_utc=? WHERE status='reserved'",
+            (utc_now(),),
+        )
+        return ids
+
+    def attempts(self) -> list[dict]:
+        rows = self._x("SELECT * FROM decision_attempts ORDER BY attempt_id").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["inference"] = json.loads(d.pop("inference_json")) if d["inference_json"] else None
+            d["evidence"] = json.loads(d.pop("evidence_json")) if d["evidence_json"] else []
+            out.append(d)
+        return out
