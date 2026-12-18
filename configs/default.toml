@@ -1,0 +1,31 @@
+# ExperimentLab configuration (all keys optional; unknown keys are rejected).
+mode = "scripted"          # "scripted" (deterministic, offline) or "local" (Ollama, Phase 4)
+seed = 42
+runs_dir = "runs"
+
+[budget]
+candidate_trials = 6       # attempts beyond fixed baselines
+cv_folds = 3
+decision_calls = 24
+repairs_per_decision = 1   # at most one repair per malformed decision
+wall_time_seconds = 1800
+
+[data]                     # resource limits; exceeding any is a hard error
+max_file_mb = 50.0
+max_rows = 100000
+max_columns = 100
+max_categories = 50        # one-hot cap per categorical feature (rest -> "infrequent")
+max_encoded_width = 2000
+max_matrix_mb = 256.0      # estimated encoded training matrix
+min_rows = 50
+min_minority_count = 20
+
+[training]
+holdout_fraction = 0.2     # sealed stratified holdout (never scored before Phase 5)
+n_jobs = 1                 # 1-2; random-forest workers only, BLAS pinned to 1 thread
+
+[ollama]
+base_url = "http://127.0.0.1:11434"   # loopback only
+# model = "qwen3:4b"                  # required when mode = "local"; chosen in Phase 4
+timeout_seconds = 120
+temperature = 0.1

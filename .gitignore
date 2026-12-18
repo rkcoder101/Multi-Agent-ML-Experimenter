@@ -1,0 +1,45 @@
+# Environments
+.venv/
+venv/
+.env
+.env.*
+
+# Python build/cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Runtime artifacts: raw data, run outputs, databases, models (never commit)
+/data/
+/runs/
+/docs/
+*.sqlite
+*.sqlite3
+*.db
+*.joblib
+*.pkl
+*.csv
+# Local config / secrets
+experimentlab.local.toml
+*.key
+*.pem
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Temporary files and logs
+*.tmp
+*.temp
+*.log
+*.swp
+*~
+/tmp/
+.cache/

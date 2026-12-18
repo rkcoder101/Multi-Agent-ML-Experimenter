@@ -1,0 +1,479 @@
+"""SQLite persistence for one run: ``runs/<run_id>/state.sqlite``.
+
+One database per run keeps runs isolated: nothing from another run can reach this one's
+observations. Every engine step writes its events *and* the resulting run state in one
+transaction (``with store.tx():``), so the stored state always matches the event log.
+
+Tables
+  run          one row: lifecycle status, stage, routing, budgets, fingerprints, flags
+  task_specs   versioned task specs (v1 = input file; later versions = human answers)
+  events       append-only log (messages, tool calls/results, decisions, state changes)
+  trials       reservations and results; at most one *completed* row per trial_key
+  proposals    experiment proposals and their review status
+  findings     auditor-tool findings (engine-generated evidence ids F01, F02, ...)
+  human_requests  open/answered clarification requests
+  memory       private working memory per role (JSON)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from experimentlab.orchestration.contracts import BudgetState, RunState
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS run (
+    run_id TEXT PRIMARY KEY,
+    created_utc TEXT NOT NULL,
+    updated_utc TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    data_path TEXT NOT NULL,
+    dataset_sha256 TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    config_sha256 TEXT NOT NULL,
+    versions_json TEXT NOT NULL,
+    pause_requested INTEGER NOT NULL DEFAULT 0,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    owner_pid INTEGER
+);
+CREATE TABLE IF NOT EXISTS task_specs (
+    version INTEGER PRIMARY KEY,
+    spec_json TEXT NOT NULL,
+    spec_sha256 TEXT NOT NULL,
+    created_utc TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    source_event_id TEXT
+);
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    ts TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    recipient TEXT,
+    message_type TEXT,
+    summary TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    parent_id TEXT,
+    budget_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS trials (
+    trial_id TEXT PRIMARY KEY,
+    trial_key TEXT NOT NULL,
+    spec_id TEXT NOT NULL,
+    spec_json TEXT NOT NULL,
+    proposal_id TEXT,
+    is_baseline INTEGER NOT NULL,
+    feature_plan_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('reserved','completed','failed','interrupted')),
+    stale INTEGER NOT NULL DEFAULT 0,
+    result_json TEXT,
+    reserved_event_id TEXT NOT NULL,
+    finished_event_id TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_completed_trial_per_key
+    ON trials(trial_key) WHERE status = 'completed';
+CREATE TABLE IF NOT EXISTS proposals (
+    proposal_id TEXT PRIMARY KEY,
+    lineage_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    spec_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    feature_plan_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN
+        ('pending','approved','revision_requested','rejected','executed','abandoned')),
+    review_json TEXT,
+    created_event_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS findings (
+    finding_id TEXT PRIMARY KEY,
+    spec_version INTEGER NOT NULL,
+    code TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    column_name TEXT,
+    detail_json TEXT NOT NULL,
+    human_message TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS human_requests (
+    request_id TEXT PRIMARY KEY,
+    created_event_id TEXT NOT NULL,
+    questions_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('open','answered')),
+    answers_json TEXT,
+    answered_utc TEXT
+);
+CREATE TABLE IF NOT EXISTS memory (
+    role TEXT PRIMARY KEY,
+    memory_json TEXT NOT NULL
+);
+"""
+
+PREFIX_TABLE = {
+    "E": ("events", "event_id"),
+    "T": ("trials", "trial_id"),
+    "P": ("proposals", "proposal_id"),
+    "F": ("findings", "finding_id"),
+    "H": ("human_requests", "request_id"),
+}
+
+
+def utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def dumps(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str)
+
+
+class RunStore:
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.conn = sqlite3.connect(self.path, isolation_level=None, timeout=10)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self._depth = 0
+
+    @classmethod
+    def create(cls, path: Path) -> RunStore:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            raise FileExistsError(f"run database already exists: {path}")
+        store = cls(path)
+        store.conn.executescript(SCHEMA)
+        return store
+
+    def close(self) -> None:
+        self.conn.close()
+
+    # -------------------------------------------------------------- transactions
+    @contextmanager
+    def tx(self):
+        """Atomic unit of work. Nested use joins the outer transaction."""
+        if self._depth == 0:
+            self.conn.execute("BEGIN IMMEDIATE")
+        self._depth += 1
+        try:
+            yield self
+        except BaseException:
+            self._depth -= 1
+            if self._depth == 0:
+                self.conn.execute("ROLLBACK")
+            raise
+        else:
+            self._depth -= 1
+            if self._depth == 0:
+                self.conn.execute("COMMIT")
+
+    def _x(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
+        return self.conn.execute(sql, params)
+
+    # -------------------------------------------------------------- run row
+    def init_run(self, state: RunState, data_path, dataset_sha, config_json, config_sha, versions):
+        now = utc_now()
+        self._x(
+            "INSERT INTO run (run_id, created_utc, updated_utc, state_json, data_path, "
+            "dataset_sha256, config_json, config_sha256, versions_json) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                state.run_id,
+                now,
+                now,
+                state.model_dump_json(),
+                str(data_path),
+                dataset_sha,
+                config_json,
+                config_sha,
+                dumps(versions),
+            ),
+        )
+
+    def run_row(self) -> sqlite3.Row:
+        return self._x("SELECT * FROM run").fetchone()
+
+    def load_state(self) -> RunState:
+        return RunState.model_validate_json(self.run_row()["state_json"])
+
+    def save_state(self, state: RunState) -> None:
+        self._x(
+            "UPDATE run SET state_json = ?, updated_utc = ?", (state.model_dump_json(), utc_now())
+        )
+
+    def set_flag(self, name: str, value: bool) -> None:
+        if name not in ("pause_requested", "cancel_requested"):
+            raise ValueError(name)
+        self._x(f"UPDATE run SET {name} = ?", (int(value),))
+
+    def flags(self) -> dict[str, bool]:
+        row = self.run_row()
+        return {"pause": bool(row["pause_requested"]), "cancel": bool(row["cancel_requested"])}
+
+    def set_owner(self, pid: int | None) -> None:
+        self._x("UPDATE run SET owner_pid = ?", (pid,))
+
+    def owner_alive(self) -> bool:
+        pid = self.run_row()["owner_pid"]
+        if not pid or pid == os.getpid():
+            return False
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+
+    # -------------------------------------------------------------- ids
+    def next_id(self, prefix: str) -> str:
+        table, _col = PREFIX_TABLE[prefix]
+        n = self._x(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        width = 4 if prefix == "E" else 2
+        return f"{prefix}{n + 1:0{width}d}"
+
+    def evidence_exists(self, evidence_id: str) -> bool:
+        spec = PREFIX_TABLE.get(evidence_id[:1])
+        if spec is None:
+            return False
+        table, col = spec
+        return (
+            self._x(f"SELECT 1 FROM {table} WHERE {col} = ?", (evidence_id,)).fetchone() is not None
+        )
+
+    # -------------------------------------------------------------- events
+    def add_event(
+        self,
+        kind: str,
+        actor: str,
+        summary: str,
+        payload: dict | None = None,
+        *,
+        recipient: str | None = None,
+        message_type: str | None = None,
+        evidence: tuple[str, ...] = (),
+        parent_id: str | None = None,
+        budget: BudgetState | None = None,
+    ) -> str:
+        event_id = self.next_id("E")
+        self._x(
+            "INSERT INTO events (event_id, ts, kind, actor, recipient, message_type, summary, "
+            "payload_json, evidence_json, parent_id, budget_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                event_id,
+                utc_now(),
+                kind,
+                actor,
+                recipient,
+                message_type,
+                summary[:500],
+                dumps(payload or {}),
+                dumps(list(evidence)),
+                parent_id,
+                budget.model_dump_json() if budget else "{}",
+            ),
+        )
+        return event_id
+
+    def events(self, kinds: tuple[str, ...] | None = None) -> list[dict]:
+        rows = self._x("SELECT * FROM events ORDER BY seq").fetchall()
+        out = []
+        for r in rows:
+            if kinds and r["kind"] not in kinds:
+                continue
+            d = dict(r)
+            d["payload"] = json.loads(d.pop("payload_json"))
+            d["evidence"] = json.loads(d.pop("evidence_json"))
+            d["budget"] = json.loads(d.pop("budget_json"))
+            out.append(d)
+        return out
+
+    def event(self, event_id: str) -> dict | None:
+        for e in self.events():
+            if e["event_id"] == event_id:
+                return e
+        return None
+
+    # -------------------------------------------------------------- task specs
+    def add_task_spec(self, version: int, spec_json: str, sha: str, reason: str, source=None):
+        self._x(
+            "INSERT INTO task_specs VALUES (?,?,?,?,?,?)",
+            (version, spec_json, sha, utc_now(), reason, source),
+        )
+
+    def task_spec_row(self, version: int) -> sqlite3.Row:
+        return self._x("SELECT * FROM task_specs WHERE version = ?", (version,)).fetchone()
+
+    def task_spec_versions(self) -> list[sqlite3.Row]:
+        return self._x("SELECT * FROM task_specs ORDER BY version").fetchall()
+
+    # -------------------------------------------------------------- trials
+    def reserve_trial(self, trial_key, spec, proposal_id, is_baseline, plan_id, event_id) -> str:
+        trial_id = self.next_id("T")
+        self._x(
+            "INSERT INTO trials (trial_id, trial_key, spec_id, spec_json, proposal_id, is_baseline,"
+            " feature_plan_id, status, reserved_event_id) VALUES (?,?,?,?,?,?,?,'reserved',?)",
+            (
+                trial_id,
+                trial_key,
+                spec.spec_id,
+                spec.model_dump_json(),
+                proposal_id,
+                int(is_baseline),
+                plan_id,
+                event_id,
+            ),
+        )
+        return trial_id
+
+    def finish_trial(self, trial_id: str, status: str, result_json: str, event_id: str) -> None:
+        self._x(
+            "UPDATE trials SET status = ?, result_json = ?, finished_event_id = ? "
+            "WHERE trial_id = ? AND status = 'reserved'",
+            (status, result_json, event_id, trial_id),
+        )
+
+    def trials(self, plan_id: str | None = None, include_stale: bool = False) -> list[dict]:
+        rows = self._x("SELECT * FROM trials ORDER BY trial_id").fetchall()
+        out = []
+        for r in rows:
+            if plan_id is not None and r["feature_plan_id"] != plan_id:
+                continue
+            if r["stale"] and not include_stale:
+                continue
+            d = dict(r)
+            d["result"] = json.loads(d["result_json"]) if d["result_json"] else None
+            d["spec"] = json.loads(d["spec_json"])
+            out.append(d)
+        return out
+
+    def trial(self, trial_id: str) -> dict | None:
+        return next((t for t in self.trials(include_stale=True) if t["trial_id"] == trial_id), None)
+
+    def completed_trial_for_key(self, trial_key: str) -> dict | None:
+        r = self._x(
+            "SELECT trial_id FROM trials WHERE trial_key = ? AND status = 'completed'", (trial_key,)
+        ).fetchone()
+        return self.trial(r["trial_id"]) if r else None
+
+    def mark_stale(self, current_plan_id: str) -> list[str]:
+        ids = [
+            r["trial_id"]
+            for r in self._x(
+                "SELECT trial_id FROM trials WHERE feature_plan_id != ? AND stale = 0",
+                (current_plan_id,),
+            ).fetchall()
+        ]
+        self._x("UPDATE trials SET stale = 1 WHERE feature_plan_id != ?", (current_plan_id,))
+        return ids
+
+    def reserved_trials(self) -> list[dict]:
+        return [t for t in self.trials(include_stale=True) if t["status"] == "reserved"]
+
+    def mark_interrupted(self, trial_id: str, event_id: str) -> None:
+        self._x(
+            "UPDATE trials SET status = 'interrupted', finished_event_id = ? WHERE trial_id = ?",
+            (event_id, trial_id),
+        )
+
+    # -------------------------------------------------------------- proposals
+    def add_proposal(
+        self, payload: dict, spec_id: str, plan_id: str, event_id: str, proposal_id: str
+    ) -> str:
+        pid = proposal_id
+        revision_of = payload.get("revision_of")
+        if revision_of and (parent := self.proposal(revision_of)):
+            lineage, revision = parent["lineage_id"], parent["revision"] + 1
+        else:
+            lineage, revision = pid, 0
+        self._x(
+            "INSERT INTO proposals (proposal_id, lineage_id, revision, spec_id, payload_json, "
+            "feature_plan_id, status, created_event_id) VALUES (?,?,?,?,?,?,'pending',?)",
+            (pid, lineage, revision, spec_id, dumps(payload), plan_id, event_id),
+        )
+        return pid
+
+    def proposal(self, proposal_id: str) -> dict | None:
+        r = self._x("SELECT * FROM proposals WHERE proposal_id = ?", (proposal_id,)).fetchone()
+        if r is None:
+            return None
+        d = dict(r)
+        d["payload"] = json.loads(d.pop("payload_json"))
+        d["review"] = json.loads(d["review_json"]) if d["review_json"] else None
+        return d
+
+    def proposals(self, plan_id: str | None = None) -> list[dict]:
+        ids = [r[0] for r in self._x("SELECT proposal_id FROM proposals ORDER BY proposal_id")]
+        props = [self.proposal(i) for i in ids]
+        return [p for p in props if plan_id is None or p["feature_plan_id"] == plan_id]
+
+    def set_proposal_status(self, proposal_id: str, status: str, review: dict | None = None):
+        if review is None:
+            self._x("UPDATE proposals SET status = ? WHERE proposal_id = ?", (status, proposal_id))
+        else:
+            self._x(
+                "UPDATE proposals SET status = ?, review_json = ? WHERE proposal_id = ?",
+                (status, dumps(review), proposal_id),
+            )
+
+    # -------------------------------------------------------------- findings
+    def add_finding(self, spec_version, code, severity, column, detail, human_message) -> str:
+        fid = self.next_id("F")
+        self._x(
+            "INSERT INTO findings VALUES (?,?,?,?,?,?,?)",
+            (fid, spec_version, code, severity, column, dumps(detail), human_message),
+        )
+        return fid
+
+    def findings(self, spec_version: int | None = None) -> list[dict]:
+        rows = self._x("SELECT * FROM findings ORDER BY finding_id").fetchall()
+        out = []
+        for r in rows:
+            if spec_version is not None and r["spec_version"] != spec_version:
+                continue
+            d = dict(r)
+            d["detail"] = json.loads(d.pop("detail_json"))
+            out.append(d)
+        return out
+
+    # -------------------------------------------------------------- human requests
+    def add_human_request(self, questions: list[dict], event_id: str, request_id: str) -> str:
+        rid = request_id
+        self._x(
+            "INSERT INTO human_requests (request_id, created_event_id, questions_json, status) "
+            "VALUES (?,?,?,'open')",
+            (rid, event_id, dumps(questions)),
+        )
+        return rid
+
+    def human_requests(self, status: str | None = None) -> list[dict]:
+        rows = self._x("SELECT * FROM human_requests ORDER BY request_id").fetchall()
+        out = []
+        for r in rows:
+            if status and r["status"] != status:
+                continue
+            d = dict(r)
+            d["questions"] = json.loads(d.pop("questions_json"))
+            d["answers"] = json.loads(d["answers_json"]) if d["answers_json"] else None
+            out.append(d)
+        return out
+
+    def answer_human_request(self, request_id: str, answers: dict) -> None:
+        self._x(
+            "UPDATE human_requests SET status = 'answered', answers_json = ?, answered_utc = ? "
+            "WHERE request_id = ? AND status = 'open'",
+            (dumps(answers), utc_now(), request_id),
+        )
+
+    # -------------------------------------------------------------- memory
+    def memory(self, role: str) -> dict:
+        r = self._x("SELECT memory_json FROM memory WHERE role = ?", (role,)).fetchone()
+        return json.loads(r[0]) if r else {}
+
+    def save_memory(self, role: str, memory: dict) -> None:
+        self._x(
+            "INSERT INTO memory VALUES (?, ?) ON CONFLICT(role) DO UPDATE SET memory_json = "
+            "excluded.memory_json",
+            (role, dumps(memory)),
+        )

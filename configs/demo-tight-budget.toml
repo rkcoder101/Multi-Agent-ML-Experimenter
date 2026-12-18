@@ -1,0 +1,11 @@
+# Scenario F (budget exhaustion): a deliberately tight budget for the demo and tests.
+mode = "scripted"
+seed = 42
+runs_dir = "runs"
+
+[budget]
+candidate_trials = 2
+cv_folds = 3
+decision_calls = 24
+repairs_per_decision = 1
+wall_time_seconds = 600
