@@ -42,7 +42,8 @@ class Thresholds:
     patience: int = 2  # consecutive non-improving candidates before a stop review
     max_revisions: int = 2  # revision requests per proposal lineage before escalation
     imbalance_share: float = 0.4  # minority share below this prefers class weighting
-    reserve_decisions: int = 7  # decisions needed to run one more cycle + final review
+    # The decision reserve is not a threshold here: the engine computes it per workflow
+    # stage (budget_rules.py) and shows it in the observation's budget.
 
     @classmethod
     def from_config(cls, cfg) -> Thresholds:
@@ -96,6 +97,22 @@ def _best(trials: list[dict], candidates_only: bool = False) -> dict | None:
     return max(pool, key=lambda t: (t["mean_macro_f1"], -int(t["trial_id"][1:])), default=None)
 
 
+BUDGET_STOPS = (
+    "candidate_budget_exhausted",
+    "decision_budget_exhausted",
+    "insufficient_decision_budget",
+)
+
+
+def _decision_stop(b) -> str:
+    """The true decision-budget reason now (budget_rules.budget_stop_problem)."""
+    return (
+        "decision_budget_exhausted"
+        if b["decisions_remaining"] <= 0
+        else "insufficient_decision_budget"
+    )
+
+
 def no_improvement_streak(trials: list[dict], min_delta: float) -> int:
     """Consecutive most-recent candidates (completed or failed) that did not beat the best
     earlier result by ``min_delta``. Interrupted attempts (crashes) are not evidence about
@@ -143,11 +160,9 @@ class ScriptedSupervisor:
                 # A budget that forced the stop check is the binding cause; otherwise the
                 # reviewer's verdict decided. Either way the verdict is in the summary.
                 trigger = mem.get("stop_trigger")
-                reason = (
-                    trigger
-                    if trigger in ("candidate_budget_exhausted", "decision_budget_exhausted")
-                    else "reviewer_recommended_stop"
-                )
+                reason = trigger if trigger in BUDGET_STOPS else "reviewer_recommended_stop"
+                if reason in ("decision_budget_exhausted", "insufficient_decision_budget"):
+                    reason = _decision_stop(b)  # re-derived: the count moved since the trigger
                 return _message(
                     "engine",
                     "completion",
@@ -165,7 +180,9 @@ class ScriptedSupervisor:
                     evidence=(last.message_id,),
                     memory={"overruled": True},
                 )
-            return self._stop(b, trials, f"reviewer verdict '{p['verdict']}' but no budget")
+            return self._stop(
+                b, trials, f"reviewer verdict '{p['verdict']}' but no budget", v.get("last_review")
+            )
 
         if kind == "rejection":
             if b["escalations"] >= 2 or not self._can_continue(b):
@@ -199,14 +216,19 @@ class ScriptedSupervisor:
         should_stop = out_of_trials or not self._can_continue(b) or streak >= self.th.patience
         if should_stop:
             has_candidate = any(not t["is_baseline"] for t in _completed(trials))
-            if has_candidate and not mem.get("final_review") and b["decisions_remaining"] >= 4:
+            if (
+                has_candidate
+                and not mem.get("final_review")
+                and b["decisions_remaining"] >= b.get("decisions_needed_to_close", 3)
+            ):
                 if out_of_trials:
                     why, trigger = "candidate budget used", "candidate_budget_exhausted"
                 elif streak >= self.th.patience:
                     why = f"{streak} candidates without improvement"
                     trigger = "insufficient_improvement"
                 else:
-                    why, trigger = "decision budget nearly used", "decision_budget_exhausted"
+                    why = "too few decisions for another experiment and a reviewed close"
+                    trigger = "insufficient_decision_budget"
                 return _message(
                     "reviewer",
                     "delegate_task",
@@ -216,7 +238,7 @@ class ScriptedSupervisor:
                     evidence=self._recent_ids(trials),
                     memory={"final_review": True, "stop_trigger": trigger},
                 )
-            return self._stop(b, trials, f"streak={streak}")
+            return self._stop(b, trials, f"streak={streak}", v.get("last_review"))
 
         guidance = ""
         change = None
@@ -233,9 +255,10 @@ class ScriptedSupervisor:
 
     # helpers -------------------------------------------------------------------------
     def _can_continue(self, b) -> bool:
-        return (
-            b["candidate_trials_remaining"] >= 1
-            and b["decisions_remaining"] >= self.th.reserve_decisions
+        """Another experiment fits: a candidate trial and the engine's stage-aware reserve
+        (decisions for the cycle plus a reviewed close afterwards)."""
+        return b["candidate_trials_remaining"] >= 1 and b["decisions_remaining"] >= b.get(
+            "decisions_needed_for_next_experiment", 6
         )
 
     def _delegate_design(self, b, change, summary, evidence=(), memory=None) -> AgentDecision:
@@ -244,11 +267,11 @@ class ScriptedSupervisor:
             payload["requested_change"] = change
         return _message("designer", "delegate_task", payload, summary, evidence, memory)
 
-    def _stop(self, b, trials, why) -> AgentDecision:
+    def _stop(self, b, trials, why, last_review=None) -> AgentDecision:
         if b["candidate_trials_remaining"] <= 0:
             reason = "candidate_budget_exhausted"
-        elif b["decisions_remaining"] < self.th.reserve_decisions:
-            reason = "decision_budget_exhausted"
+        elif b["decisions_remaining"] < b.get("decisions_needed_for_next_experiment", 6):
+            reason = _decision_stop(b)
         else:
             reason = "insufficient_improvement"
         best = self._best_id(trials)
@@ -257,7 +280,7 @@ class ScriptedSupervisor:
             "completion",
             {"reason": reason, "best_trial": best},
             f"Stopping: {reason} ({why}); best development-CV trial {best}.",
-            evidence=(best,),
+            evidence=(best, (last_review or {}).get("event_id")),
         )
 
     @staticmethod
@@ -702,6 +725,10 @@ class ScriptedReviewer:
                         built["trial_id"],
                     )
         if problem is None:
+            # Minimum evidence for an approval (engine rule): cite the proposal, the trials it
+            # is weighed against (and the one it builds on), and say what it tests.
+            anchor = ref or _best(trials) or (done[0] if done else None)
+            builds_on = prop["payload"].get("builds_on")
             return _message(
                 "engine",
                 "approval",
@@ -710,9 +737,18 @@ class ScriptedReviewer:
                     "reasons": [
                         f"{rationale}: bounded, untried, and consistent with recorded variance"
                     ],
+                    "tests": (
+                        f"whether {spec['family'].replace('_', ' ')} with these settings beats "
+                        f"{anchor['trial_id'] if anchor else 'the baselines'} on mean CV macro F1"
+                    ),
                 },
                 f"Approve {pid} ({rationale}).",
-                evidence=(msg.message_id, ref["trial_id"] if ref else None),
+                evidence=(
+                    pid,
+                    msg.message_id,
+                    anchor["trial_id"] if anchor else None,
+                    builds_on,
+                ),
             )
         change, reason, ref_id = problem
         if prop["revision"] >= self.th.max_revisions:
@@ -770,6 +806,7 @@ class ScriptedReviewer:
                     "verdict": "improvement_not_supported",
                     "reasons": [f"{detail}; not larger than fold sd {noise:.3f} in every fold"],
                     "best_trial": base["trial_id"] if gain <= 0 else best["trial_id"],
+                    "comparison_id": last.get("event_id"),
                 },
                 f"No candidate reliably beats the logistic baseline ({detail}).",
                 evidence=ev,
@@ -783,6 +820,7 @@ class ScriptedReviewer:
                     "reasons": [f"{detail}, but fold sd {out['std_a']:.3f} is high"],
                     "best_trial": best["trial_id"],
                     "requested_change": "reduce_variance",
+                    "comparison_id": last.get("event_id"),
                 },
                 f"Improvement looks real but unstable ({detail}); request a lower-variance run.",
                 evidence=ev,
@@ -794,6 +832,7 @@ class ScriptedReviewer:
                 "verdict": "recommend_stop",
                 "reasons": [f"{detail}; gain exceeds fold sd {noise:.3f} in all folds"],
                 "best_trial": best["trial_id"],
+                "comparison_id": last.get("event_id"),
             },
             f"Best result is supported ({detail}); further search is unlikely to change the "
             "conclusion.",

@@ -13,6 +13,7 @@ wall_time_seconds = 1800
 invalid_decisions = 3          # invalid decisions (after repair) before the run FAILS
 max_hops_without_progress = 12 # agent turns without a trial or audit result
 max_revisions_per_lineage = 2  # hard cap on reviewer revision requests per proposal lineage
+# (Phase 6) the decision reserve is derived per workflow stage, not configured
 
 [data]                     # resource limits; exceeding any is a hard error
 max_file_mb = 50.0
@@ -25,7 +26,7 @@ min_rows = 50
 min_minority_count = 20
 
 [training]
-holdout_fraction = 0.2     # sealed stratified holdout (never scored before Phase 5)
+holdout_fraction = 0.2     # sealed stratified holdout, scored once at finalization
 n_jobs = 1                 # 1-2; random-forest workers only, BLAS pinned to 1 thread
 
 [ollama]                   # used only when mode = "local"
@@ -47,4 +48,11 @@ var_threshold = 0.03       # fold standard deviation considered "high variance"
 patience = 2               # non-improving candidates before asking for a stop review
 max_revisions = 2          # revision requests before the reviewer escalates
 imbalance_share = 0.4      # minority share below which class weighting is preferred
-reserve_decisions = 7      # decisions kept back for one more cycle plus a final review
+
+[selection]                # predeclared final-model rule (development CV only, never holdout)
+tolerance = 0.005          # mean CV macro-F1 gap treated as a tie; inside it the simpler model wins
+
+[dashboard]                # local dashboard (experimentlab ui) and its background workers
+max_active_jobs = 1        # runs or finalizations executing at the same time
+poll_seconds = 2.0         # page refresh interval while a job is active
+stale_queue_seconds = 60.0 # a queued job whose worker never started is abandoned

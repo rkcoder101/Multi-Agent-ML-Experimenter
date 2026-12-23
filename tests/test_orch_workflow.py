@@ -240,9 +240,17 @@ def test_decision_budget_is_enforced_by_the_engine(tmp_path, config, fixture_csv
         def decide(self, obs):
             return msg("auditor", "delegate_task", {"task": "audit"})
 
-    state, _ = run(tmp_path, config, csv, spec, policies=policies(supervisor=Endless()))
+    # Since Phase 5 a repeated audit request for an already-clear spec is rejected as a
+    # duplicate; a generous invalid-decision limit keeps the focus on the decision budget.
+    loose = config.model_copy(
+        update={"budget": config.budget.model_copy(update={"invalid_decisions": 20})}
+    )
+    state, store = run(tmp_path, loose, csv, spec, policies=policies(supervisor=Endless()))
     assert state.termination_reason == "decision_budget_exhausted"
     assert state.budget.decisions_used == state.budget.decisions_limit == 24
+    assert any(
+        "repeated request" in (e["summary"] or "") for e in store.events(("decision_rejected",))
+    )
 
 
 def test_no_progress_loop_is_cut(tmp_path, config, fixture_csv):

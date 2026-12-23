@@ -1,0 +1,38 @@
+# Phase 6 FULL benchmark: 4 final tasks x 3 seeds x 4 strategies = 48 runs (24 LLM).
+# Approved review decisions: credit_g added as the 4th task (C), decision cap 24 -> 30 (B).
+# Runs ONLY with explicit approval (`benchmark run --confirm-full`). Final tasks were never
+# used for development, prompts or debugging; their holdouts are scored once, in batch,
+# after every selection is locked.
+benchmark_id = "final-p6-v2"   # v1 (36 cells, cap 24) was planned but never run
+kind = "full"
+protocol_version = "bench-protocol-v1"
+protocol_doc = "docs/benchmark-protocol.md"
+tasks = ["linear_mixed", "hastie_nonlinear", "quality_imbalanced", "credit_g"]
+seeds = [101, 202, 303]
+strategies = ["random_search", "scripted_multi_agent", "llm_single_agent", "llm_multi_agent"]
+order_seed = 20261219
+holdout_fraction = 0.2
+
+[budget]
+candidate_trials = 6
+cv_folds = 3
+decision_calls = 30          # one total for all roles of a run; same for C and D
+repairs_per_decision = 1
+wall_time_seconds = 1800
+max_total_tokens = 250000
+
+[model]
+model = "qwen2.5:7b"
+digest = "845dbda0ea48ed749caafd9e6037047aa19acfcfd82e704d7ca97d631a0b697e"
+base_url = "http://127.0.0.1:11434"
+temperature = 0.0
+num_ctx = 4096
+num_predict = 400
+timeout_seconds = 120.0
+keep_alive = "10m"
+warmup = true
+
+[analysis]
+practical_tie = 0.01
+bootstrap_resamples = 2000
+bootstrap_seed = 20261219

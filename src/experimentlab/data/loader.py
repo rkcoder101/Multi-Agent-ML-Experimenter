@@ -59,6 +59,35 @@ def _read_header(path: Path) -> list[str]:
     return header
 
 
+MAX_RAGGED_EXAMPLES = 5
+
+
+def ragged_rows(lines, n_fields: int) -> list[tuple[int, int]]:
+    """(data row, field count) for rows whose field count differs from the header's.
+
+    pandas does not reject these reliably: a row with extra fields silently becomes an
+    index (or is truncated with ``index_col=False``), so every reader checks with the
+    ``csv`` module first. ``lines`` yields the text *after* the header. Blank lines are
+    skipped (pandas skips them too). At most ``MAX_RAGGED_EXAMPLES`` are returned.
+    """
+    bad = []
+    i = -1
+    for row in csv.reader(lines):
+        if not row:
+            continue
+        i += 1  # 0-based data row, as in the loaded frame's index
+        if len(row) != n_fields:
+            bad.append((i, len(row)))
+            if len(bad) >= MAX_RAGGED_EXAMPLES:
+                break
+    return bad
+
+
+def ragged_message(bad: list[tuple[int, int]], n_fields: int) -> str:
+    shown = ", ".join(f"data row {r} has {n}" for r, n in bad)
+    return f"rows with a different number of fields than the header's {n_fields}: {shown}"
+
+
 def load_csv(path: Path | str, limits: DataLimits) -> LoadedDataset:
     path = Path(path)
     if not path.is_file():
@@ -95,6 +124,18 @@ def load_csv(path: Path | str, limits: DataLimits) -> LoadedDataset:
     if dupes:
         raise _fail("invalid_csv", f"duplicate column names: {dupes}")
 
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as fh:
+            next(csv.reader(fh), None)  # skip the header (validated above)
+            bad = ragged_rows(fh, len(header))
+    except (UnicodeDecodeError, csv.Error) as exc:
+        raise _fail("invalid_csv", f"CSV could not be parsed: {exc}") from exc
+    if bad:
+        raise _fail(
+            "invalid_csv",
+            ragged_message(bad, len(header)),
+            "Every row must have one value per column (quote values that contain commas).",
+        )
     try:
         frame = pd.read_csv(
             path,

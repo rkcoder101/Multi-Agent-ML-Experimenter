@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from experimentlab.orchestration.contracts import BudgetState, RunState
+from experimentlab.procs import token_alive, token_for
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS run (
@@ -140,7 +141,53 @@ CREATE TABLE IF NOT EXISTS decision_attempts (
     response_text TEXT
 );
 """
-SCHEMA_VERSION = 2
+# Schema v3 (Phase 5): run ownership token (process identity) and finalization records.
+# Holdout metrics live only in the finalization table, never in events, so no agent view
+# (views.py reads messages and tool results) can ever include them.
+SCHEMA_V3 = """
+CREATE TABLE IF NOT EXISTS finalization (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    status TEXT NOT NULL CHECK (status IN
+        ('in_progress','selection_locked','evaluated','finalized','failed')),
+    owner_token TEXT,
+    started_utc TEXT NOT NULL,
+    updated_utc TEXT NOT NULL,
+    finished_utc TEXT,
+    selection_json TEXT,
+    selection_sha256 TEXT,
+    selection_locked_utc TEXT,
+    metrics_json TEXT,
+    dev_prediction_sha256 TEXT,
+    manifest_json TEXT,
+    manifest_sha256 TEXT,
+    model_sha256 TEXT,
+    fits INTEGER NOT NULL DEFAULT 0,
+    holdout_evaluations_started INTEGER NOT NULL DEFAULT 0,
+    holdout_evaluations_completed INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    failed_stage TEXT,
+    error TEXT
+);
+CREATE TABLE IF NOT EXISTS finalization_log (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    step TEXT NOT NULL,
+    detail_json TEXT NOT NULL
+);
+"""
+# Schema v4 (Phase 6): holdout predictions of the finalized model (predicted labels and
+# positive-class scores in holdout row order, no labels). Used only after finalization, by
+# the vault's paired comparison of two finalized runs on the same split (benchmark).
+SCHEMA_V4 = """
+CREATE TABLE IF NOT EXISTS holdout_predictions (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    created_utc TEXT NOT NULL,
+    split_id TEXT NOT NULL,
+    predictions_json TEXT NOT NULL,
+    sha256 TEXT NOT NULL
+);
+"""
+SCHEMA_VERSION = 4
 
 PREFIX_TABLE = {
     "E": ("events", "event_id"),
@@ -176,9 +223,23 @@ class RunStore:
             self._migrate()
 
     def _migrate(self) -> None:
-        if self.conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
-            self.conn.executescript(SCHEMA_V2)
-            self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+        if version >= SCHEMA_VERSION:
+            return
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            if self.conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+                for stmt in (SCHEMA_V2 + SCHEMA_V3 + SCHEMA_V4).split(";"):
+                    if stmt.strip():
+                        self.conn.execute(stmt)
+                cols = {r[1] for r in self.conn.execute("PRAGMA table_info(run)")}
+                if "owner_token" not in cols:
+                    self.conn.execute("ALTER TABLE run ADD COLUMN owner_token TEXT")
+                self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
 
     @classmethod
     def create(cls, path: Path) -> RunStore:
@@ -255,17 +316,45 @@ class RunStore:
         return {"pause": bool(row["pause_requested"]), "cancel": bool(row["cancel_requested"])}
 
     def set_owner(self, pid: int | None) -> None:
-        self._x("UPDATE run SET owner_pid = ?", (pid,))
+        token = token_for(pid) if pid else None
+        self._x("UPDATE run SET owner_pid = ?, owner_token = ?", (pid, token))
+
+    def claim_owner(self) -> bool:
+        """Atomically become the run's single executing owner. False if another live
+        process (identified by pid and start time, not just pid) already owns it."""
+        mine = token_for()
+        with self.tx():
+            row = self.run_row()
+            current = row["owner_token"]
+            if current and current != mine and token_alive(current):
+                return False
+            self._x("UPDATE run SET owner_pid = ?, owner_token = ?", (os.getpid(), mine))
+        return True
+
+    def release_owner(self) -> None:
+        self._x(
+            "UPDATE run SET owner_pid = NULL, owner_token = NULL WHERE owner_token = ?",
+            (token_for(),),
+        )
 
     def owner_alive(self) -> bool:
-        pid = self.run_row()["owner_pid"]
+        """True if *another* live process owns the run (this process never counts)."""
+        row = self.run_row()
+        token = row["owner_token"]  # column guaranteed by the v3 migration
+        pid = row["owner_pid"]
         if not pid or pid == os.getpid():
             return False
+        if token:
+            return token_alive(token)
         try:
             os.kill(pid, 0)
         except OSError:
             return False
         return True
+
+    def owner_token(self) -> str | None:
+        row = self.run_row()
+        return row["owner_token"]
 
     # -------------------------------------------------------------- ids
     def next_id(self, prefix: str) -> str:
@@ -592,3 +681,74 @@ class RunStore:
             d["evidence"] = json.loads(d.pop("evidence_json")) if d["evidence_json"] else []
             out.append(d)
         return out
+
+    # -------------------------------------------------------------- finalization
+    def finalization(self) -> dict | None:
+        r = self._x("SELECT * FROM finalization WHERE id = 1").fetchone()
+        if r is None:
+            return None
+        d = dict(r)
+        for k in ("selection", "metrics", "manifest"):
+            raw = d.pop(f"{k}_json")
+            d[k] = json.loads(raw) if raw else None
+        return d
+
+    def create_finalization(self, owner_token: str) -> None:
+        now = utc_now()
+        self._x(
+            "INSERT INTO finalization (id, status, owner_token, started_utc, updated_utc, "
+            "attempts) VALUES (1, 'in_progress', ?, ?, ?, 1)",
+            (owner_token, now, now),
+        )
+
+    def update_finalization(self, **fields) -> None:
+        allowed = {
+            "status",
+            "owner_token",
+            "finished_utc",
+            "selection_json",
+            "selection_sha256",
+            "selection_locked_utc",
+            "metrics_json",
+            "dev_prediction_sha256",
+            "manifest_json",
+            "manifest_sha256",
+            "model_sha256",
+            "fits",
+            "holdout_evaluations_started",
+            "holdout_evaluations_completed",
+            "attempts",
+            "failed_stage",
+            "error",
+        }
+        bad = set(fields) - allowed
+        if bad:
+            raise ValueError(f"unknown finalization fields {sorted(bad)}")
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        self._x(
+            f"UPDATE finalization SET {cols}, updated_utc = ? WHERE id = 1",
+            (*fields.values(), utc_now()),
+        )
+
+    def log_finalization(self, step: str, detail: dict | None = None) -> None:
+        self._x(
+            "INSERT INTO finalization_log (ts, step, detail_json) VALUES (?,?,?)",
+            (utc_now(), step, dumps(detail or {})),
+        )
+
+    def save_holdout_predictions(self, split_id: str, predictions: dict, sha: str) -> None:
+        self._x(
+            "INSERT OR REPLACE INTO holdout_predictions (id, created_utc, split_id, "
+            "predictions_json, sha256) VALUES (1, ?, ?, ?, ?)",
+            (utc_now(), split_id, dumps(predictions), sha),
+        )
+
+    def holdout_predictions(self) -> dict | None:
+        r = self._x("SELECT * FROM holdout_predictions WHERE id = 1").fetchone()
+        if r is None:
+            return None
+        return dict(r) | {"predictions": json.loads(r["predictions_json"])}
+
+    def finalization_log(self) -> list[dict]:
+        rows = self._x("SELECT * FROM finalization_log ORDER BY seq").fetchall()
+        return [dict(r) | {"detail": json.loads(r["detail_json"])} for r in rows]

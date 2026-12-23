@@ -18,13 +18,26 @@ htmlcov/
 # Runtime artifacts: raw data, run outputs, databases, models (never commit)
 /data/
 /runs/
-/docs/
+/benchmarks/
+# docs/: private working notes stay ignored (reviews, setup notes, raw screenshot folders);
+# only the public documentation, sanitized images and published benchmark records are kept.
+/docs/*
+!/docs/design.md
+!/docs/benchmark-protocol.md
+!/docs/benchmark-results.md
+!/docs/datasets.md
+!/docs/limitations.md
+!/docs/demo.md
+!/docs/images/
+!/docs/benchmark/
 *.sqlite
 *.sqlite3
 *.db
 *.joblib
 *.pkl
 *.csv
+# published benchmark records (no private data)
+!/docs/benchmark/*.csv
 # Local config / secrets
 experimentlab.local.toml
 *.key

@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import time
 from collections.abc import Callable
@@ -30,6 +29,7 @@ from pydantic import TypeAdapter, ValidationError
 from experimentlab.config import AppConfig
 from experimentlab.contracts import ExperimentSpec, TaskSpec, TrialResult
 from experimentlab.hashing import canonical_json
+from experimentlab.orchestration import budget_rules as br
 from experimentlab.orchestration.context import RunContext, build_context
 from experimentlab.orchestration.contracts import (
     CHOICES_BY_CODE,
@@ -40,7 +40,25 @@ from experimentlab.orchestration.contracts import (
     AgentMessage,
     RunState,
 )
-from experimentlab.orchestration.errors import ContextOverflow, InvalidDecision, PolicyUnavailable
+from experimentlab.orchestration.errors import (
+    ContextOverflow,
+    InvalidDecision,
+    OwnershipError,
+    PolicyUnavailable,
+)
+from experimentlab.orchestration.evidence import (
+    EvidenceRuleError,
+    check_approval,
+    check_completion,
+    check_review_request,
+    check_review_result,
+    comparisons,
+    compatibility,
+    eligible_trials,
+    evidence_state,
+    resolve_result_citations,
+    visible_event_ids,
+)
 from experimentlab.orchestration.policies import Policy
 from experimentlab.orchestration.state import (
     STAGE_OF_ACTOR,
@@ -53,7 +71,13 @@ from experimentlab.orchestration.state import (
 )
 from experimentlab.orchestration.store import RunStore
 from experimentlab.orchestration.tools import ToolEnv, ToolError, ToolRegistry, default_registry
-from experimentlab.orchestration.views import _audit_clear, build_observation, scan_done
+from experimentlab.orchestration.views import (
+    _audit_clear,
+    build_observation,
+    reserve_inputs,
+    scan_done,
+)
+from experimentlab.selection import NoEligibleTrial, choose
 from experimentlab.training.candidates import BASELINES
 from experimentlab.training.cv import cross_validate_spec, trial_key
 
@@ -123,6 +147,10 @@ def status_for(reason: str) -> RunStatus:
 
 
 class Orchestrator:
+    workflow = br.MULTI_AGENT  # decision costs per stage (stage-aware reserve)
+    required_roles: tuple[str, ...] = ROLES
+    strategy = "multi_agent"
+
     def __init__(
         self,
         store: RunStore,
@@ -135,7 +163,7 @@ class Orchestrator:
         trainer: Callable[..., TrialResult] = cross_validate_spec,
         faults: Faults | None = None,
     ):
-        missing = set(ROLES) - set(policies)
+        missing = set(self.required_roles) - set(policies)
         if missing:
             raise ValueError(f"missing policies for roles: {sorted(missing)}")
         self.store = store
@@ -146,10 +174,12 @@ class Orchestrator:
         self.clock = clock
         self.trainer = trainer
         self.faults = faults or Faults()
+        self._last_obs = None  # observation of the decision being validated
         self.state: RunState = store.load_state()
         self.versions: dict[str, str] = json.loads(store.run_row()["versions_json"])
         self._last_tick = clock()
         self._baselines_ok = False
+        self._ctx: RunContext | None = None
 
     # ================================================================= state helpers
     def _save(self, **update: Any) -> None:
@@ -180,6 +210,8 @@ class Orchestrator:
         self._budget(active_seconds=round(self.state.budget.active_seconds + spent, 4))
 
     def terminate(self, reason: str, detail: str = "", best_trial: str | None = None) -> None:
+        """End the run. ``best_trial`` is the agent's claim (a recommendation); the engine's
+        deterministic CV selection is recorded beside it and is the only one ever used."""
         new = status_for(reason)
         with self.store.tx():
             self._save(termination_reason=reason, termination_detail=detail[:300])
@@ -188,8 +220,47 @@ class Orchestrator:
                 "run_terminated",
                 "engine",
                 f"{reason}{': ' + detail if detail else ''}",
-                {"reason": reason, "detail": detail, "status": new.value, "best_trial": best_trial},
+                {
+                    "reason": reason,
+                    "detail": detail,
+                    "status": new.value,
+                    "best_trial": best_trial,  # agent recommendation (unverified)
+                    "engine_selection": self._selection_preview(),
+                    "decision_budget": self._budget_record(),
+                },
             )
+
+    def _needed_for_next(self) -> int | None:
+        """Stage-aware reserve now: decisions another experiment plus a proper close need."""
+        ctx = self._ctx
+        if ctx is None or not ctx.ready:
+            return None
+        _cand, has_comparison = reserve_inputs(ctx, self.store)
+        return br.needed_for_experiment(self.workflow, has_comparison=has_comparison)
+
+    def _budget_record(self) -> dict:
+        b = self.state.budget
+        return br.budget_record(
+            limit=b.decisions_limit,
+            used=b.decisions_used,
+            required_reserve=self._needed_for_next(),
+            workflow=self.workflow.name,
+        )
+
+    def _selection_preview(self) -> dict | None:
+        """Deterministic CV selection at stop time (a preview; finalization locks it)."""
+        ctx = self._ctx
+        if ctx is None or not ctx.ready:
+            return None
+        eligible = eligible_trials(self.store, compatibility(ctx, self.config, self.versions))
+        try:
+            chosen, band, _why = choose(eligible, self.config.selection.tolerance)
+        except NoEligibleTrial:
+            return {"trial_id": None, "reason": "no eligible trial"}
+        return {"trial_id": chosen.trial_id, "tied_band": [c.trial_id for c in band]}
+
+    def _eligible(self, ctx: RunContext):
+        return eligible_trials(self.store, compatibility(ctx, self.config, self.versions))
 
     def message(self, event_id: str) -> AgentMessage:
         e = self.store.event(event_id)
@@ -216,11 +287,12 @@ class Orchestrator:
             return self.state
         if self.state.status == RunStatus.WAITING_FOR_HUMAN:
             return self.state
-        self.store.set_owner(os.getpid())
+        if not self.store.claim_owner():  # atomic: one executing process per run
+            raise OwnershipError(f"run {self.state.run_id} is executed by another live process")
         try:
             return self._run(max_steps)
         finally:
-            self.store.set_owner(None)
+            self.store.release_owner()
 
     def _run(self, max_steps: int | None) -> RunState:
         if self.store.flags()["cancel"]:
@@ -241,6 +313,7 @@ class Orchestrator:
                     {"pending_message_id": self.state.pending_message_id},
                 )
         ctx = self._prepare()
+        self._ctx = ctx
         if self.state.status != RunStatus.RUNNING:
             return self.state
 
@@ -250,7 +323,7 @@ class Orchestrator:
             if self.state.status != RunStatus.RUNNING:
                 return self.state
             self._tick()
-            if ctx.ready and not self._baselines_ok and _audit_clear(self.store, ctx.spec_version):
+            if ctx.ready and not self._baselines_ok and self._audit_ok(ctx):
                 self._ensure_baselines(ctx)  # only after the audit of this spec version is clear
                 self._baselines_ok = True
             flags = self.store.flags()
@@ -273,10 +346,28 @@ class Orchestrator:
                 if b.decisions_remaining <= 0:
                     self.terminate("decision_budget_exhausted", f"{b.decisions_used} used")
                     return self.state
+                if self._design_cannot_finish(b):
+                    self.terminate(
+                        "insufficient_decision_budget",
+                        f"{b.decisions_remaining} decision(s) left: a proposal and its review "
+                        f"need {br.physical_minimum(self.workflow)}",
+                    )
+                    return self.state
                 self._agent_turn(ctx)
         if self.state.status == RunStatus.RUNNING:
             self.terminate("max_steps_reached", f"hard cap of {hard_cap} steps")
         return self.state
+
+    def _audit_ok(self, ctx: RunContext) -> bool:
+        """Baselines run once the audit of the current task spec is clear."""
+        return _audit_clear(self.store, ctx.spec_version)
+
+    def _design_cannot_finish(self, b) -> bool:
+        """The designer is about to start a proposal that could not be reviewed: stop with
+        the true reason instead of spending the last decisions on it."""
+        return self.state.next_actor == "designer" and b.decisions_remaining < br.physical_minimum(
+            self.workflow
+        )
 
     # ================================================================= preparation
     def _prepare(self) -> RunContext | None:
@@ -419,7 +510,8 @@ class Orchestrator:
                     role, pending, attempt, getattr(policy, "name", type(policy).__name__)
                 )
                 self._budget(decisions_used=b.decisions_used + 1)
-            obs = build_observation(role, ctx, self.store, self.state, inbox, error)
+            obs = self._observe(role, ctx, inbox, error)
+            self._last_obs = obs  # what this agent could see: bounds evidence resolution
             decision, outcome, category = None, None, None
             if hasattr(policy, "last_inference"):
                 policy.last_inference = None
@@ -502,6 +594,9 @@ class Orchestrator:
             )
             self._route("supervisor", eid)
 
+    def _observe(self, role: str, ctx: RunContext, inbox, error: str | None):
+        return build_observation(role, ctx, self.store, self.state, inbox, error)
+
     def _count_tokens(self, inference: dict | None) -> None:
         if not inference:
             return
@@ -541,6 +636,29 @@ class Orchestrator:
         for ev in d.evidence:
             if not self.store.evidence_exists(ev):
                 raise DecisionRejected(f"evidence id {ev!r} does not exist in this run")
+        # A cited engine result event may stand for the trial it reports (verified against
+        # stored records); the rules see the resolved ids, the record keeps the original.
+        eligible = {c.trial_id for c in self._eligible(ctx)} if ctx.ready else set()
+        resolved, audit = resolve_result_citations(
+            self.store, d.evidence, eligible, visible_event_ids(self._last_obs)
+        )
+        checked_d = d.model_copy(update={"evidence": resolved}) if resolved != d.evidence else d
+        try:
+            checked = self._validate_decision(role, checked_d, ctx, inbox)
+        except DecisionRejected as exc:
+            refused = [f"{r['cited']} ({r['not_resolved']})" for r in audit if "not_resolved" in r]
+            if refused:
+                raise DecisionRejected(
+                    f"{exc}; cited result events not accepted as trial evidence: "
+                    + "; ".join(refused),
+                    exc.category,
+                ) from None
+            raise
+        if audit:
+            checked["evidence_resolution"] = audit
+        return checked
+
+    def _validate_decision(self, role: str, d: AgentDecision, ctx: RunContext, inbox) -> dict:
         if d.kind == "tool":
             return self._validate_tool(role, d, inbox)
         return self._validate_message(role, d, ctx, inbox)
@@ -601,7 +719,17 @@ class Orchestrator:
         plan_id = ctx.plan.plan_id if ctx.plan else None
         extra: dict[str, Any] = {}
 
-        if mtype == "delegate_task" and payload.task == "design":
+        if mtype == "delegate_task" and payload.task == "audit":
+            if _audit_clear(self.store, ctx.spec_version):
+                raise DecisionRejected(
+                    f"repeated request: the audit of task spec v{ctx.spec_version} is already "
+                    "clear and nothing has changed since; choose another action"
+                )
+        elif mtype == "delegate_task" and payload.task == "review_results":
+            state = evidence_state(self._eligible(ctx), plan_id)
+            self._rule(check_review_request, self.store, state)
+            extra["evidence_state"] = state
+        elif mtype == "delegate_task" and payload.task == "design":
             if not _audit_clear(self.store, ctx.spec_version):
                 raise DecisionRejected("design requires a clear audit of the current task spec")
             if not ctx.ready:
@@ -611,6 +739,12 @@ class Orchestrator:
             if not 1 <= payload.allocated_trials <= b.candidate_trials_remaining:
                 raise DecisionRejected(
                     f"allocated_trials must be 1..{b.candidate_trials_remaining} (remaining)"
+                )
+            if b.decisions_remaining < br.physical_minimum(self.workflow):
+                raise DecisionRejected(
+                    f"insufficient decision budget for a design cycle: a proposal and its "
+                    f"review need {br.physical_minimum(self.workflow)} more decisions, "
+                    f"{b.decisions_remaining} remain; stop with insufficient_decision_budget"
                 )
         elif mtype == "findings":
             if not self._scanned(ctx.spec_version):
@@ -670,6 +804,14 @@ class Orchestrator:
                 prop["revision"] >= self.config.budget.max_revisions_per_lineage
             ):
                 raise DecisionRejected("revision limit reached for this lineage; reject instead")
+            if mtype == "approval":
+                self._rule(
+                    check_approval,
+                    payload.model_dump(mode="json"),
+                    d.evidence,
+                    prop,
+                    self._eligible(ctx),
+                )
         elif mtype == "review_result":
             if not (
                 last is not None
@@ -678,6 +820,17 @@ class Orchestrator:
             ):
                 raise DecisionRejected("review_result is only valid when results were requested")
             self._check_trial(payload.best_trial, plan_id)
+            eligible = self._eligible(ctx)
+            self._rule(
+                check_review_result,
+                payload.model_dump(mode="json"),
+                d.evidence,
+                eligible,
+                comparisons(self.store, eligible),
+                tolerance=self.config.selection.tolerance,
+                candidates_remaining=b.candidate_trials_remaining,
+            )
+            extra["evidence_state"] = evidence_state(eligible, plan_id)
         elif mtype == "completion":
             reason = payload.reason
             if reason in ENGINE_ONLY_REASONS:
@@ -691,8 +844,38 @@ class Orchestrator:
             }.get(reason)
             if needs and (last is None or last.message_type != needs):
                 raise DecisionRejected(f"{reason} must follow a {needs} message")
+            if reason == "no_eligible_experiments":
+                if last.sender != "designer":
+                    raise DecisionRejected(
+                        "no_eligible_experiments must follow the designer's report that no "
+                        f"untried experiment is worth a trial; this failure came from "
+                        f"{last.sender}"
+                    )
+                if b.candidate_trials_remaining <= 0:
+                    raise DecisionRejected(
+                        "the candidate budget is exhausted: the accurate reason is "
+                        "candidate_budget_exhausted"
+                    )
             self._check_trial(payload.best_trial, plan_id)
+            self._rule(
+                check_completion,
+                payload.model_dump(mode="json"),
+                d.evidence,
+                self.store,
+                self._eligible(ctx),
+                tolerance=self.config.selection.tolerance,
+                decisions_remaining=b.decisions_remaining,
+                needed_for_next=self._needed_for_next() or 0,
+            )
         return {"payload": payload.model_dump(mode="json"), **extra}
+
+    @staticmethod
+    def _rule(check, *args, **kwargs) -> None:
+        """Run an evidence rule; a failure is a repairable semantic rejection."""
+        try:
+            check(*args, **kwargs)
+        except EvidenceRuleError as exc:
+            raise DecisionRejected(str(exc)) from None
 
     def _check_trial(self, trial_id: str | None, plan_id: str | None) -> None:
         if trial_id is None:
@@ -728,7 +911,12 @@ class Orchestrator:
             "tool_call",
             role,
             d.summary,
-            {"tool": tool.name, "arguments": args},
+            {"tool": tool.name, "arguments": args}
+            | (
+                {"evidence_resolution": checked["evidence_resolution"]}
+                if "evidence_resolution" in checked
+                else {}
+            ),
             evidence=d.evidence,
             parent_id=pending,
         )
@@ -775,6 +963,10 @@ class Orchestrator:
             payload["proposal_id"] = checked["proposal_id"]
         if mtype == "human_clarification_request":
             payload["request_id"] = checked["request_id"]
+        if "evidence_state" in checked:  # engine-computed: which trials a review is about
+            payload["evidence_state"] = checked["evidence_state"]
+        if "evidence_resolution" in checked:  # original citations stay in ``evidence``
+            payload["evidence_resolution"] = checked["evidence_resolution"]
         eid = self._event(
             "message",
             role,
@@ -790,7 +982,9 @@ class Orchestrator:
         review = {"event_id": eid, "reasons": payload.get("reasons", [])}
 
         if mtype == "experiment_proposal":
-            proposal = {k: v for k, v in payload.items() if k != "proposal_id"}
+            proposal = {
+                k: v for k, v in payload.items() if k not in ("proposal_id", "evidence_resolution")
+            }
             self.store.add_proposal(
                 proposal, checked["spec_id"], ctx.plan.plan_id, eid, checked["proposal_id"]
             )
@@ -857,15 +1051,26 @@ class Orchestrator:
                 self._route("supervisor", eid)
             return
 
+        self._train_candidate(spec, ctx, pid, approval.message_id, recipient="supervisor")
+
+    def _train_candidate(
+        self, spec, ctx: RunContext, pid: str | None, parent_id: str | None, recipient: str
+    ) -> tuple[str, TrialResult, str]:
+        """Reserve, train and record one candidate trial. Shared by every strategy (the
+        multi-agent route after a reviewer approval, the single-agent gate, random search),
+        so all of them use the same reservation, training tool, trial key and records."""
+        b = self.state.budget
+        key = self._key(spec, ctx)
+        label = f"for {pid}" if pid else "(random search)"
         with self.store.tx():  # 1) reserve and charge the budget BEFORE training
             rid = self._event(
                 "trial_reserved",
                 "engine",
                 f"reserve candidate {b.candidate_trials_used + 1}/{b.candidate_trials_limit} "
-                f"for {pid}",
+                f"{label}",
                 {"proposal_id": pid, "spec_id": spec.spec_id, "trial_key": key},
-                evidence=(pid,),
-                parent_id=approval.message_id,
+                evidence=(pid,) if pid else (),
+                parent_id=parent_id,
             )
             tid = self.store.reserve_trial(key, spec, pid, False, ctx.plan.plan_id, rid)
             self._budget(
@@ -877,21 +1082,24 @@ class Orchestrator:
 
         result = self._train(spec, ctx)  # 2) deterministic training tool (Phase 2 code)
 
-        with self.store.tx():  # 3) record the result and hand control to the supervisor
+        with self.store.tx():  # 3) record the result and hand control on
             eid = self._event(
                 "message",
                 "engine",
-                f"train_model {tid} for {pid}: {_score(result)}",
+                f"train_model {tid} {label}: {_score(result)}",
                 _result_payload(tid, pid, result),
-                recipient="supervisor",
+                recipient=recipient,
                 message_type="tool_result",
-                evidence=(tid, pid),
+                evidence=(tid, pid) if pid else (tid,),
                 parent_id=rid,
             )
             self.store.finish_trial(tid, result.status, result.model_dump_json(), eid)
-            self.store.set_proposal_status(pid, "executed")
+            if pid:
+                self.store.set_proposal_status(pid, "executed")
             self._budget(hops_without_progress=0)
-            self._route("supervisor", eid)
+            if recipient in STAGE_OF_ACTOR:
+                self._route(recipient, eid)
+        return tid, result, eid
 
 
 # ===================================================================== helpers

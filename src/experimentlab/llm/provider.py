@@ -87,6 +87,8 @@ class FaultInjectingProvider:
     recorded on the attempt (``fault_injected``) and in the run's model description.
     """
 
+    controlled_fault = True  # start_run refuses this provider unless controlled_demo=True
+
     def __init__(self, inner: ChatProvider, role: str) -> None:
         self.inner = inner
         self.role = role

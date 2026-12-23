@@ -89,7 +89,166 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--json", action="store_true", help="Machine-readable output.")
     _add_run_parser(sub)
     _add_llm_parser(sub)
+    pd_ = sub.add_parser(
+        "predict",
+        help="Predict with a finalized run's exported pipeline (verified before loading).",
+    )
+    pd_.add_argument("--run-id", required=True, help="A finalized run.")
+    pd_.add_argument("--input", type=Path, required=True, help="CSV with the feature columns.")
+    pd_.add_argument("--output", type=Path, required=True, help="Where to write predictions.")
+    pd_.add_argument("--force", action="store_true", help="Overwrite an existing output file.")
+    pd_.add_argument("--config", type=Path, help="TOML config file.")
+    pd_.add_argument("--runs-dir", type=Path, help="Override the runs directory.")
+    pd_.add_argument("--json", action="store_true")
+    ui = sub.add_parser("ui", help="Launch the local dashboard (127.0.0.1 only).")
+    ui.add_argument("--port", type=int, default=8501)
+    ui.add_argument("--config", type=Path, help="TOML config file.")
+    ui.add_argument("--runs-dir", type=Path, help="Override the runs directory.")
+    _add_benchmark_parser(sub)
+    wk = sub.add_parser(
+        "worker",
+        help="Internal: execute one dashboard job (started by the dashboard, not by hand).",
+    )
+    wk.add_argument("job_id")
+    wk.add_argument("--config", type=Path, help="TOML config file.")
+    wk.add_argument("--runs-dir", type=Path, help="Override the runs directory.")
     return parser
+
+
+def _add_benchmark_parser(sub) -> None:
+    bm = sub.add_parser(
+        "benchmark",
+        help="Phase 6 strategy benchmark: validate, plan, pilot, run, status, resume, "
+        "finalize, report.",
+    )
+    acts = bm.add_subparsers(dest="bench_command", metavar="ACTION", required=True)
+    common = {
+        "--root": dict(
+            type=Path,
+            default=Path("benchmarks"),
+            help="Folder holding benchmark folders (default: benchmarks/).",
+        ),
+        "--source-dir": dict(
+            type=Path,
+            default=Path("data/benchmark"),
+            help="Where user-supplied public datasets live.",
+        ),
+    }
+
+    def add(name, text, *, config=False, bench=False):
+        p = acts.add_parser(name, help=text)
+        if config:
+            p.add_argument("config", type=Path, help="Benchmark TOML (configs/benchmark/).")
+        if bench:
+            p.add_argument("bench_dir", type=Path, help="Benchmark folder created by plan.")
+        for flag, kw in common.items():
+            if flag == "--root" and bench:
+                continue
+            p.add_argument(flag, **kw)
+        p.add_argument("--json", action="store_true")
+        return p
+
+    add("validate", "Validate a benchmark config and show its cells (writes nothing).", config=True)
+    add(
+        "plan",
+        "Materialise data, freeze the protocol fingerprint and the cell matrix.",
+        config=True,
+    )
+    pi = add("pilot", "Plan and run a pilot config (pilot tasks only).", config=True)
+    pi.add_argument("--max-cells", type=int)
+    for name, text in (
+        ("run", "Run open cells of a planned benchmark, in order."),
+        ("resume", "Same as run: continue after an interruption."),
+    ):
+        r = add(name, text, bench=True)
+        r.add_argument("--max-cells", type=int)
+        r.add_argument(
+            "--confirm-full",
+            action="store_true",
+            help="Required to execute a FULL benchmark (explicit approval).",
+        )
+    add("status", "Cell matrix and counts.", bench=True)
+    add(
+        "finalize",
+        "Lock the selection manifest, then score every holdout once (batch).",
+        bench=True,
+    )
+    add("report", "Rebuild every result artifact and chart from persisted records.", bench=True)
+    add(
+        "verify",
+        "Read-only integrity checks: matrix, fingerprint, paired splits, equal budgets, "
+        "sealed holdout, selection manifest, one holdout evaluation per run.",
+        bench=True,
+    )
+    cell = acts.add_parser("_cell", help=argparse.SUPPRESS)
+    cell.add_argument("bench_dir", type=Path)
+    cell.add_argument("cell_id")
+    cell.add_argument("--source-dir", type=Path, default=Path("data/benchmark"))
+
+
+def _benchmark_command(args) -> int:
+    from experimentlab.benchmark import report, runner
+    from experimentlab.benchmark.protocol import load_benchmark_config
+
+    cmd = args.bench_command
+    if cmd == "_cell":
+        rec = runner.execute_cell(args.bench_dir, args.cell_id, source_dir=args.source_dir)
+        return EXIT_OK if rec["selection"].get("selection_locked") else EXIT_FAIL
+    try:
+        if cmd == "validate":
+            cfg = load_benchmark_config(args.config)
+            cells = runner.cell_order(cfg)
+            out = {
+                "benchmark_id": cfg.benchmark_id,
+                "kind": cfg.kind,
+                "cells": len(cells),
+                "llm_cells": sum(c[2] in ("llm_single_agent", "llm_multi_agent") for c in cells),
+                "order": [runner.cell_id(*c) for c in cells],
+            }
+        elif cmd in ("plan", "pilot"):
+            cfg = load_benchmark_config(args.config)
+            if cmd == "pilot" and cfg.kind != "pilot":
+                raise runner.BenchmarkError("`benchmark pilot` takes a pilot config only")
+            out = runner.plan(args.config, args.root, source_dir=args.source_dir)
+            out.pop("datasets", None)
+            if cmd == "pilot":
+                out = runner.run(
+                    out["bench_dir"], max_cells=args.max_cells, source_dir=args.source_dir
+                )
+                report.write_report(runner.bench_dir_for(cfg, args.root))
+        elif cmd in ("run", "resume"):
+            out = runner.run(
+                args.bench_dir,
+                max_cells=args.max_cells,
+                allow_full=args.confirm_full,
+                source_dir=args.source_dir,
+            )
+        elif cmd == "status":
+            out = runner.status(args.bench_dir)
+        elif cmd == "finalize":
+            out = runner.finalize(args.bench_dir, source_dir=args.source_dir)
+            out |= report.write_report(args.bench_dir)
+        elif cmd == "verify":
+            from experimentlab.benchmark.integrity import verify
+
+            out = verify(args.bench_dir, source_dir=args.source_dir)
+            print(json.dumps(out, indent=2))
+            return EXIT_OK if out["ok"] else EXIT_FAIL
+        else:
+            out = report.write_report(args.bench_dir)
+    except (runner.BenchmarkError, ConfigError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    if args.json or cmd in ("plan", "report", "validate"):
+        print(json.dumps(out, indent=2, default=str))
+    else:
+        print(json.dumps({k: v for k, v in out.items() if k != "rows"}, indent=2, default=str))
+        for r in out.get("rows", []):
+            print(
+                f"  {r['position'] + 1:>3} {r['cell_id']:<48} {r['status']:<12} "
+                f"{r['wall_seconds']:>7.0f}s  {r['error'] or ''}"
+            )
+    return EXIT_OK
 
 
 def _add_llm_parser(sub) -> None:
@@ -142,8 +301,9 @@ def _add_run_parser(sub) -> None:
     st.add_argument(
         "--corrupt-first-reply",
         choices=["designer", "reviewer", "supervisor", "auditor"],
-        help="DEMO ONLY (local mode): corrupt this role's first model reply so the engine "
-        "rejects it and the model must repair it. Labelled CONTROLLED in the report.",
+        help="DIAGNOSTIC ONLY (local mode, CLI only; never offered by the dashboard): corrupt "
+        "this role's first model reply so the engine rejects it and the model must repair it. "
+        "The run is labelled CONTROLLED in its report.",
     )
     common(st, with_id=False)
     for p in (st, rs := acts.add_parser("resume", help="Continue a paused or crashed run.")):
@@ -180,6 +340,30 @@ def _add_run_parser(sub) -> None:
         help="e.g. F03=unavailable_at_prediction (repeat for each finding)",
     )
     common(acts.add_parser("list", help="List runs."), with_id=False)
+    common(
+        acts.add_parser(
+            "recommend",
+            help="Deterministic CV selection right now (not locked; the holdout stays sealed).",
+        )
+    )
+    fz = acts.add_parser(
+        "finalize",
+        help="Lock the CV selection, refit on development rows, score the sealed holdout once, "
+        "export the pipeline and reports.",
+    )
+    common(fz)
+    fz.add_argument(
+        "--confirm", action="store_true", help="Required: authorises the one-time holdout use."
+    )
+    fz.add_argument(
+        "--recover",
+        action="store_true",
+        help="Continue an interrupted or failed finalization from its recorded stage.",
+    )
+    common(acts.add_parser("results", help="Stored final results of a finalized run."))
+    ex = acts.add_parser("export", help="Verify the exported bundle; optionally zip a copy.")
+    common(ex)
+    ex.add_argument("--zip", type=Path, help="Write a .zip copy of the verified bundle here.")
 
 
 def _run_config(args):
@@ -333,6 +517,7 @@ def _run_command(args) -> int:
             max_steps=args.steps,
             faults=_faults(args),
             policies=policies,
+            controlled_demo=bool(args.corrupt_first_reply),
         )
         return _print_state(config, run_id, args.json)
     if cmd == "resume":
@@ -353,6 +538,8 @@ def _run_command(args) -> int:
         fn = runs.pause_run if cmd == "pause" else runs.cancel_run
         print(fn(config, args.run_id))
         return EXIT_OK
+    if cmd in ("recommend", "finalize", "results", "export"):
+        return _final_command(config, args)
     store = runs.open_store(config, args.run_id)
     if cmd == "trace":
         if args.json:
@@ -405,6 +592,166 @@ def _run_command(args) -> int:
         )
         return EXIT_OK
     raise ValueError(cmd)  # pragma: no cover
+
+
+def _final_command(config, args) -> int:
+    from experimentlab.finalization import service as fin
+
+    cmd = args.run_command
+    if cmd == "recommend":
+        rec = fin.recommend(config, args.run_id)
+        if args.json:
+            print(json.dumps(rec, indent=2))
+            return EXIT_OK
+        print(
+            f"recommended (development CV only, not locked): {rec['selected_trial_id']} — "
+            f"{rec['selected_description']}"
+        )
+        print(f"  {rec['tie_breaking']}")
+        for e in rec["eligible"]:
+            print(
+                f"  {e['trial_id']:<4} {e['kind']:<9} mean {e['mean_macro_f1']:.4f} ± "
+                f"{e['std_macro_f1']:.4f}  {e['family']}"
+            )
+        for e in rec["excluded"]:
+            print(f"  {e['trial_id']:<4} excluded: {e['reason']}")
+        if rec.get("agent_recommendation"):
+            a = rec["agent_recommendation"]
+            print(
+                f"  agent recommendation (unverified): {a['trial_id']} — "
+                + ("agrees" if a["agrees_with_selection"] else "differs")
+            )
+        print("  holdout: sealed (finalize with --confirm to score it once)")
+        return EXIT_OK
+    if cmd == "finalize":
+        out = fin.finalize_run(config, args.run_id, confirm=args.confirm, recover=args.recover)
+        return _print_final(out, args.json)
+    out = fin.finalization_status(config, args.run_id)
+    if out is None or out["status"] != "finalized":
+        state = "not started" if out is None else f"{out['status']} ({out.get('error')})"
+        print(f"run {args.run_id} is not finalized: {state}", file=sys.stderr)
+        return EXIT_USAGE
+    if cmd == "results":
+        return _print_final(out, args.json)
+    integ = out["integrity"]
+    if args.zip is not None:
+        import zipfile
+
+        if args.zip.suffix != ".zip" or args.zip.exists():
+            print("error: --zip must be a new .zip path", file=sys.stderr)
+            return EXIT_USAGE
+        if not integ["ok"]:
+            print("error: bundle failed verification; not exporting", file=sys.stderr)
+            return EXIT_FAIL
+        base = Path(out["artifact_dir"])
+        with zipfile.ZipFile(args.zip, "w", zipfile.ZIP_DEFLATED) as zf:
+            for name in sorted([*integ["files"], "manifest.json"]):
+                zf.write(base / name, f"{args.run_id}/{name}")
+    if args.json:
+        print(json.dumps(integ | {"zip": str(args.zip) if args.zip else None}, indent=2))
+    else:
+        print(f"bundle {out['artifact_dir']}: {'VERIFIED' if integ['ok'] else 'FAILED'}")
+        for name, f in sorted(integ["files"].items()):
+            print(f"  {name:<20} {f['bytes']:>9} B  sha256 {f['sha256'][:16]}…")
+        for p in integ["problems"]:
+            print(f"  problem: {p}")
+        if args.zip:
+            print(f"  zip copy: {args.zip}")
+    return EXIT_OK if integ["ok"] else EXIT_FAIL
+
+
+def _print_final(out: dict, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(out, indent=2, default=str))
+        return EXIT_OK
+    sel, m = out["selection"], out["metrics"]
+    h, cv = m["holdout"], m["development_cv"]
+    print(
+        f"run {out['run_id']}: {out['status']}"
+        + (" (stored result; nothing refit or rescored)" if out["stored_result"] else "")
+    )
+    print(f"  selected {sel['selected_trial_id']}: {sel['selected_description']}")
+    print(f"  development CV macro F1 {cv['mean_macro_f1']:.4f} ± {cv['std_macro_f1']:.4f}")
+    print(
+        f"  holdout ({h['n_rows']} rows): macro F1 {h['macro_f1']:.4f}, accuracy "
+        f"{h['accuracy']:.4f}, balanced accuracy {h['balanced_accuracy']:.4f}, ROC-AUC "
+        f"{h['roc_auc'] if h['roc_auc'] is None else round(h['roc_auc'], 4)}"
+    )
+    print(f"  holdout - CV macro F1: {m['holdout_minus_cv_macro_f1']:+.4f}")
+    print(
+        f"  fits {out['fits']}; holdout evaluations started "
+        f"{out['holdout_evaluations_started']}, completed {out['holdout_evaluations_completed']}"
+    )
+    if out.get("integrity"):
+        print(
+            f"  bundle {'verified' if out['integrity']['ok'] else 'FAILED'}: {out['artifact_dir']}"
+        )
+    return EXIT_OK
+
+
+def _predict_command(args) -> int:
+    from experimentlab.predict import PredictionInputError, predict_csv
+
+    config = _run_config(args)
+    try:
+        out = predict_csv(config, args.run_id, args.input, args.output, force=args.force)
+    except PredictionInputError as exc:
+        for p in exc.problems:
+            print(f"error: {p}", file=sys.stderr)
+        return EXIT_USAGE
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"wrote {out['output']} ({out['rows']} rows; counts {out['prediction_counts']})")
+        for kind, cols in out["ignored_columns"].items():
+            print(f"  ignored {kind} columns: {cols}")
+    return EXIT_OK
+
+
+def _ui_command(args) -> int:
+    import subprocess
+
+    app = Path(__file__).parent / "ui" / "app.py"
+    env = dict(os.environ)
+    if args.config:
+        env["EXPERIMENTLAB_CONFIG"] = str(args.config.resolve())
+    if args.runs_dir:
+        env["EXPERIMENTLAB_RUNS_DIR"] = str(args.runs_dir.resolve())
+    config = _run_config(args)
+    cmd = [
+        sys.executable,
+        "-m",
+        "streamlit",
+        "run",
+        str(app),
+        *ui_flags(args.port, upload_mb=int(config.data.max_file_mb)),
+    ]
+    print(f"ExperimentLab dashboard: http://127.0.0.1:{args.port} (local only; Ctrl+C stops)")
+    return subprocess.call(cmd, env=env)
+
+
+def ui_flags(port: int, upload_mb: int = 50) -> list[str]:
+    """Loopback only, no telemetry, no file watcher, uploads capped at the CSV limit."""
+    return [
+        "--server.address=127.0.0.1",
+        f"--server.port={port}",
+        "--server.headless=true",
+        "--browser.gatherUsageStats=false",
+        "--server.fileWatcherType=none",
+        f"--server.maxUploadSize={max(1, upload_mb)}",
+        "--server.enableCORS=true",
+        "--server.enableXsrfProtection=true",
+        "--client.toolbarMode=minimal",
+        "--theme.base=light",
+        "--theme.primaryColor=#1b64be",
+        "--theme.backgroundColor=#ffffff",
+        "--theme.secondaryBackgroundColor=#f5f6f8",
+        "--theme.textColor=#191919",
+        "--theme.linkColor=#1b64be",
+        "--theme.borderColor=#e3e5e8",
+        "--theme.sidebar.backgroundColor=#f5f6f8",
+        "--client.showErrorDetails=type",
+    ]
 
 
 def format_report(report: ValidationReport) -> str:
@@ -467,6 +814,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "llm":
             return _llm_command(args)
+
+        if args.command == "predict":
+            return _predict_command(args)
+
+        if args.command == "ui":
+            return _ui_command(args)
+
+        if args.command == "benchmark":
+            return _benchmark_command(args)
+
+        if args.command == "worker":
+            from experimentlab.jobs import run_job
+
+            return run_job(_run_config(args), args.job_id)
 
         if args.command in ("validate", "baseline"):
             config = load_config(args.config)

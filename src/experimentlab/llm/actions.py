@@ -32,10 +32,12 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, ValidationError, create_model
 
 from experimentlab.config import AppConfig
+from experimentlab.orchestration.budget_rules import MULTI_AGENT, physical_minimum
 from experimentlab.orchestration.contracts import AgentDecision, AgentObservation, ToolCall
 from experimentlab.orchestration.errors import InvalidDecision
+from experimentlab.orchestration.evidence import hypothesis_problem
 
-SCHEMA_VERSION = "p4-schema-v1"
+SCHEMA_VERSION = "p6-schema-v3"
 
 REQUESTED_CHANGES = ["simpler", "reduce_variance", "controlled_comparison", "different_family"]
 VERDICTS = ["continue", "recommend_stop", "improvement_not_supported", "high_variance"]
@@ -75,13 +77,17 @@ FIELDS: dict[str, FieldDef] = {
     "max_depth": FieldDef("integer", "forest max depth", 1, 32),
     "min_samples_leaf": FieldDef("integer", "forest min leaf size", 1, 50),
     "max_features": FieldDef("enum", "forest features per split", values=("sqrt", "log2")),
-    "hypothesis": FieldDef("string", "expected effect and why"),
+    "hypothesis": FieldDef(
+        "string", "one testable sentence of at least 6 words: the expected effect and why"
+    ),
     "rationale": FieldDef("string", "label of at most five words"),
     "success_criterion": FieldDef("string", "measurable outcome"),
     "builds_on": FieldDef("id_enum", "trial id this extends"),
     # reviewer
     "reasons": FieldDef("string_list", "one to three concrete reasons"),
     "verdict": FieldDef("enum", "results verdict", values=tuple(VERDICTS)),
+    "tests": FieldDef("string", "what this experiment tests, one sentence"),
+    "comparison_id": FieldDef("id_enum", "engine comparison id the verdict rests on"),
 }
 
 RF_FIELDS = ("n_estimators", "max_depth", "min_samples_leaf", "max_features")
@@ -277,6 +283,15 @@ def _completed_ids(trials: list[dict]) -> list[str]:
     return [t["trial_id"] for t in trials if t["status"] == "completed"]
 
 
+def _nameable_best(v: dict, done: list[str]) -> list[str]:
+    """Trials a best_trial claim may name without contradicting the engine's measured
+    ranking (selection.claim_problem). Older views without a ranking fall back to all."""
+    ranking = v.get("ranking")
+    if ranking is None:
+        return done
+    return [r["trial_id"] for r in ranking if r.get("may_be_named_best")]
+
+
 # ----------------------------------------------------------------------------- roles
 
 
@@ -290,7 +305,11 @@ def supervisor_situation(obs: AgentObservation, config: AppConfig) -> Situation:
         t["trial_id"] for t in trials if t["status"] == "completed" and not t["is_baseline"]
     ]
     remaining = int(b.get("candidate_trials_remaining", 0))
-    sit = Situation("supervisor", [], enums={"trial_a": done, "trial_b": done, "best_trial": done})
+    sit = Situation(
+        "supervisor",
+        [],
+        enums={"trial_a": done, "trial_b": done, "best_trial": _nameable_best(v, done)},
+    )
 
     if not v.get("audit_clear"):
         sit.options.append(
@@ -311,6 +330,7 @@ def supervisor_situation(obs: AgentObservation, config: AppConfig) -> Situation:
         and v.get("data_ready")
         and not v.get("open_human_requests")
         and remaining > 0
+        and int(b.get("decisions_remaining", 0)) >= physical_minimum(MULTI_AGENT)
     ):
         sit.limits["allocated_trials"] = (1, remaining)
         sit.options.append(
@@ -334,7 +354,8 @@ def supervisor_situation(obs: AgentObservation, config: AppConfig) -> Situation:
                 ),
             )
         )
-    if candidates_done:
+    if candidates_done and not v.get("results_review_current"):
+        # Not offered again for unchanged evidence (the engine rejects such a repeat).
         sit.options.append(
             Option(
                 "request_results_review",
@@ -359,11 +380,18 @@ def supervisor_situation(obs: AgentObservation, config: AppConfig) -> Situation:
     if lt == "rejection":
         reasons.append("unresolved_disagreement")
     if lt == "failure":
-        reasons += ["no_eligible_experiments", "unrecoverable_failure"]
+        # "no eligible experiments" is the designer's report, never an engine hand-back after
+        # another role's invalid output, and never true once the candidate budget is used up
+        if last.sender == "designer" and remaining > 0:
+            reasons.append("no_eligible_experiments")
+        reasons.append("unrecoverable_failure")
     if remaining <= 0:
         reasons.append("candidate_budget_exhausted")
-    if int(b.get("decisions_remaining", 0)) <= 4:
+    left = int(b.get("decisions_remaining", 0))
+    if left <= 0:
         reasons.append("decision_budget_exhausted")
+    elif left < int(b.get("decisions_needed_for_next_experiment", 0)):
+        reasons.append("insufficient_decision_budget")  # engine-computed reserve
     if candidates_done and lt == "review_result":
         # Protocol rule: a stop on a *judgement* (not a budget) follows an independent
         # results review. The supervisor still decides whether and when to ask for one.
@@ -575,8 +603,25 @@ def designer_situation(obs: AgentObservation, config: AppConfig) -> Situation:
 def reviewer_situation(obs: AgentObservation, config: AppConfig) -> Situation:
     v = obs.view
     last = _last(obs)
-    done = _completed_ids(v.get("trials", []))
-    sit = Situation("reviewer", [], enums={"trial_a": done, "trial_b": done, "best_trial": done})
+    trials = v.get("trials", [])
+    done = _completed_ids(trials)
+    has_candidate = any(t["status"] == "completed" and not t["is_baseline"] for t in trials)
+    is_baseline = {t["trial_id"]: t["is_baseline"] for t in trials}
+    comps = [
+        c["comparison_id"]
+        for c in v.get("comparisons", [])
+        if not (is_baseline.get(c["trial_a"]) and is_baseline.get(c["trial_b"]))
+    ]
+    sit = Situation(
+        "reviewer",
+        [],
+        enums={
+            "trial_a": done,
+            "trial_b": done,
+            "best_trial": _nameable_best(v, done),
+            "comparison_id": comps,
+        },
+    )
     if last is not None and last.message_type == "experiment_proposal":
         pid = last.payload["proposal_id"]
         prop = next((p for p in v.get("proposals", []) if p["proposal_id"] == pid), None)
@@ -590,24 +635,37 @@ def reviewer_situation(obs: AgentObservation, config: AppConfig) -> Situation:
                 }
                 if mtype != "approval" and o["requested_change"]:
                     payload["requested_change"] = o["requested_change"]
+                if mtype == "approval":
+                    payload["tests"] = trim(o["tests"], 200)
                 return message(o, to, mtype, payload)
 
             return build
 
-        sit.options.append(
-            Option(
-                "approve",
-                f"approve {pid} for training",
-                ("reasons",),
-                (),
-                review("approval", "engine"),
+        blocked = hypothesis_problem(prop["payload"]) if prop else None
+        if blocked:  # the approval rule would refuse it: offer only revision or rejection
+            sit.notes.append(
+                f"approve is not available: {pid}'s hypothesis is not a testable statement "
+                f"({blocked})"
             )
-        )
+        else:
+            sit.options.append(
+                Option(
+                    "approve",
+                    f"approve {pid} for training (evidence must cite {pid} and the completed "
+                    "trial(s) you weighed it against; say what it tests)",
+                    ("reasons", "tests"),
+                    (),
+                    review("approval", "engine"),
+                )
+            )
         if revision < config.budget.max_revisions_per_lineage:
             sit.options.append(
                 Option(
                     "request_revision",
-                    f"send {pid} back to the designer with a requested change",
+                    f"send {pid} back to the designer with a requested change"
+                    + (
+                        f" (required: its hypothesis is not testable, {blocked})" if blocked else ""
+                    ),
                     ("reasons", "requested_change"),
                     (),
                     review("revision_request", "designer"),
@@ -622,13 +680,23 @@ def reviewer_situation(obs: AgentObservation, config: AppConfig) -> Situation:
                 review("rejection", "supervisor"),
             )
         )
-    else:
+    elif not (has_candidate and len(done) >= 2 and not comps):
+        # With a completed candidate, a verdict must rest on an engine comparison: until one
+        # exists only compare_trials is offered.
+        needs_comparison = has_candidate and len(done) >= 2
         sit.options.append(
             Option(
                 "review_result",
-                "give the supervisor a verdict on the results so far",
-                ("verdict", "reasons"),
-                ("best_trial", "requested_change"),
+                "give the supervisor a verdict on the results so far"
+                + (
+                    " (cite a comparison_id; best_trial must be one the ranking allows)"
+                    if needs_comparison
+                    else ""
+                ),
+                ("verdict", "reasons", "comparison_id", "best_trial")
+                if needs_comparison
+                else ("verdict", "reasons"),
+                ("requested_change",) if needs_comparison else ("best_trial", "requested_change"),
                 lambda o: message(
                     o,
                     "supervisor",
@@ -639,6 +707,7 @@ def reviewer_situation(obs: AgentObservation, config: AppConfig) -> Situation:
                             "reasons": [trim(r, 200) for r in o["reasons"]][:5],
                             "best_trial": o["best_trial"],
                             "requested_change": o["requested_change"],
+                            "comparison_id": o.get("comparison_id"),
                         }
                     ),
                 ),

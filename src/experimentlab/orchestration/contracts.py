@@ -37,6 +37,7 @@ MessageType = Literal[
 TerminationReason = Literal[
     "candidate_budget_exhausted",
     "decision_budget_exhausted",
+    "insufficient_decision_budget",
     "no_eligible_experiments",
     "insufficient_improvement",
     "reviewer_recommended_stop",
@@ -125,6 +126,9 @@ class ProposalReview(_Rec):
     proposal_id: str
     reasons: tuple[str, ...] = Field(min_length=1, max_length=5)
     requested_change: RequestedChange | None = None
+    tests: str | None = Field(
+        default=None, max_length=200, description="What the experiment tests (required to approve)."
+    )
 
 
 class ReviewResult(_Rec):
@@ -132,6 +136,9 @@ class ReviewResult(_Rec):
     reasons: tuple[str, ...] = Field(min_length=1, max_length=5)
     best_trial: str | None = None
     requested_change: RequestedChange | None = None
+    comparison_id: str | None = Field(
+        default=None, description="Event id of the engine-computed compare_trials result cited."
+    )
 
 
 class HumanQuestion(_Rec):

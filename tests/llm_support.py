@@ -88,6 +88,7 @@ def _role_of(system: str) -> str:
         ("auditor", "You are the data auditor."),
         ("designer", "You are the experiment designer."),
         ("reviewer", "You are the independent reviewer."),
+        ("agent", "You are the only agent in ExperimentLab"),
     ):
         if title in system:
             return role
@@ -204,13 +205,32 @@ class AutoModel:
                 success_criterion="mean macro F1 above the logistic baseline",
             )
         if role == "reviewer":
+            ev = call.schema["properties"]["evidence"].get("items", {}).get("enum", [])
             if "approve" in acts:
-                return blank(call, "approve", reasons=["bounded and untried"])
+                cite = [i for i in ev if i.startswith("P")][-1:] + [
+                    i for i in ev if i.startswith("T")
+                ][:2]
+                return blank(
+                    call,
+                    "approve",
+                    reasons=["bounded, untried and consistent with recorded variance"],
+                    tests="whether a deeper forest beats the logistic baseline",
+                    evidence=cite,
+                )
+            if "review_result" not in acts:  # a verdict needs an engine comparison first
+                trials = call.schema["properties"]["trial_a"]["enum"]
+                done = [t for t in trials if t is not None]
+                return blank(call, "compare_trials", trial_a=done[-1], trial_b=done[1])
+            best = first_enum(call, "best_trial")
             return blank(
                 call,
                 "review_result",
                 verdict="recommend_stop",
-                reasons=["best candidate is supported"],
-                best_trial=first_enum(call, "best_trial"),
+                reasons=["the best candidate is supported by the comparison"],
+                best_trial=best,
+                comparison_id=first_enum(call, "comparison_id")
+                if "comparison_id" in call.schema["properties"]
+                else None,
+                evidence=[best] if best else ev[:1],
             )
         raise AssertionError(role)

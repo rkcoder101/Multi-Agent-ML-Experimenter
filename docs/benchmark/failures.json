@@ -1,0 +1,324 @@
+[
+  {
+    "cell_id": "linear_mixed__s101__llm_single_agent",
+    "strategy": "llm_single_agent",
+    "task_id": "linear_mixed",
+    "seed": 101,
+    "run_outcome": "failed_fallback_baseline",
+    "failure_category": "repeated_invalid_decisions",
+    "stop_category": null,
+    "termination_detail": "last error from agent: G4 novelty: duplicate experiment: spec 30e306df tried",
+    "problems": [
+      "run FAILED (repeated_invalid_decisions)",
+      "3 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "linear_mixed__s101__llm_multi_agent",
+    "strategy": "llm_multi_agent",
+    "task_id": "linear_mixed",
+    "seed": 101,
+    "run_outcome": "failed_fallback_baseline",
+    "failure_category": "invalid_structured_decision",
+    "stop_category": null,
+    "termination_detail": "Stopping due to invalid experiment proposal; T02 is the highest mean baseline.",
+    "problems": [
+      "run FAILED (unrecoverable_failure)",
+      "1 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "linear_mixed__s202__llm_multi_agent",
+    "strategy": "llm_multi_agent",
+    "task_id": "linear_mixed",
+    "seed": 202,
+    "run_outcome": "failed_fallback_baseline",
+    "failure_category": "evidence_validation",
+    "stop_category": null,
+    "termination_detail": "Stopping due to reviewer rejection without valid decision.",
+    "problems": [
+      "run FAILED (unrecoverable_failure)",
+      "1 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "linear_mixed__s202__llm_single_agent",
+    "strategy": "llm_single_agent",
+    "task_id": "linear_mixed",
+    "seed": 202,
+    "run_outcome": "failed_fallback_baseline",
+    "failure_category": "repeated_invalid_decisions",
+    "stop_category": null,
+    "termination_detail": "last error from agent: repeated tool call: compare_trials({\"trial_a\":\"T02\",\"trial_b\":\"T05\"}) was already made (E0029) and its result cannot have changed; choose a different action",
+    "problems": [
+      "run FAILED (repeated_invalid_decisions)",
+      "3 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "linear_mixed__s303__llm_multi_agent",
+    "strategy": "llm_multi_agent",
+    "task_id": "linear_mixed",
+    "seed": 303,
+    "run_outcome": "failed_fallback_candidate",
+    "failure_category": "model_inference",
+    "stop_category": null,
+    "termination_detail": "Stopping due to designer failure; T04 is the highest mean candidate.",
+    "problems": [
+      "run FAILED (unrecoverable_failure)",
+      "1 invalid decision(s)",
+      "interrupted attempts 0, sessions 2"
+    ]
+  },
+  {
+    "cell_id": "linear_mixed__s303__llm_single_agent",
+    "strategy": "llm_single_agent",
+    "task_id": "linear_mixed",
+    "seed": 303,
+    "run_outcome": "failed_fallback_baseline",
+    "failure_category": "repeated_invalid_decisions",
+    "stop_category": null,
+    "termination_detail": "last error from agent: G4 novelty: duplicate experiment: spec cb074886 tried",
+    "problems": [
+      "run FAILED (repeated_invalid_decisions)",
+      "3 invalid decision(s)",
+      "interrupted attempts 0, sessions 2"
+    ]
+  },
+  {
+    "cell_id": "hastie_nonlinear__s101__llm_multi_agent",
+    "strategy": "llm_multi_agent",
+    "task_id": "hastie_nonlinear",
+    "seed": 101,
+    "run_outcome": "failed_fallback_baseline",
+    "failure_category": "evidence_validation",
+    "stop_category": null,
+    "termination_detail": "Stopping due to reviewer rejection; T02 is the highest mean trial.",
+    "problems": [
+      "run FAILED (unrecoverable_failure)",
+      "1 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "hastie_nonlinear__s101__llm_single_agent",
+    "strategy": "llm_single_agent",
+    "task_id": "hastie_nonlinear",
+    "seed": 101,
+    "run_outcome": "failed_fallback_candidate",
+    "failure_category": "repeated_invalid_decisions",
+    "stop_category": null,
+    "termination_detail": "last error from agent: G4 novelty: duplicate experiment: spec 1d12d7f6 tried",
+    "problems": [
+      "run FAILED (repeated_invalid_decisions)",
+      "3 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "hastie_nonlinear__s202__llm_single_agent",
+    "strategy": "llm_single_agent",
+    "task_id": "hastie_nonlinear",
+    "seed": 202,
+    "run_outcome": "failed_fallback_candidate",
+    "failure_category": "repeated_invalid_decisions",
+    "stop_category": null,
+    "termination_detail": "last error from agent: G4 novelty: duplicate experiment: spec a69723ed tried",
+    "problems": [
+      "run FAILED (repeated_invalid_decisions)",
+      "3 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "hastie_nonlinear__s303__llm_single_agent",
+    "strategy": "llm_single_agent",
+    "task_id": "hastie_nonlinear",
+    "seed": 303,
+    "run_outcome": "failed_fallback_candidate",
+    "failure_category": "repeated_invalid_decisions",
+    "stop_category": null,
+    "termination_detail": "last error from agent: G4 novelty: duplicate experiment: spec 6c4dbac1 tried",
+    "problems": [
+      "run FAILED (repeated_invalid_decisions)",
+      "3 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "hastie_nonlinear__s303__llm_multi_agent",
+    "strategy": "llm_multi_agent",
+    "task_id": "hastie_nonlinear",
+    "seed": 303,
+    "run_outcome": "completed_candidate_selected",
+    "failure_category": null,
+    "stop_category": "budget_exhaustion",
+    "termination_detail": "Stopping due to insufficient decision budget; T06 has the highest mean CV macro F1.",
+    "problems": [
+      "2 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "quality_imbalanced__s101__llm_multi_agent",
+    "strategy": "llm_multi_agent",
+    "task_id": "quality_imbalanced",
+    "seed": 101,
+    "run_outcome": "failed_fallback_baseline",
+    "failure_category": "invalid_structured_decision",
+    "stop_category": null,
+    "termination_detail": "Stopping due to unrecoverable failure; T02 is the best supported trial.",
+    "problems": [
+      "run FAILED (unrecoverable_failure)",
+      "1 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "quality_imbalanced__s101__llm_single_agent",
+    "strategy": "llm_single_agent",
+    "task_id": "quality_imbalanced",
+    "seed": 101,
+    "run_outcome": "failed_fallback_baseline",
+    "failure_category": "repeated_invalid_decisions",
+    "stop_category": null,
+    "termination_detail": "last error from agent: repeated tool call: compare_trials({\"trial_a\":\"T02\",\"trial_b\":\"T04\"}) was already made (E0021) and its result cannot have changed; choose a different action",
+    "problems": [
+      "run FAILED (repeated_invalid_decisions)",
+      "3 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "quality_imbalanced__s202__llm_multi_agent",
+    "strategy": "llm_multi_agent",
+    "task_id": "quality_imbalanced",
+    "seed": 202,
+    "run_outcome": "failed_fallback_baseline",
+    "failure_category": "evidence_validation",
+    "stop_category": null,
+    "termination_detail": "Stopping due to reviewer rejection of the best trial; no valid decision.",
+    "problems": [
+      "run FAILED (unrecoverable_failure)",
+      "1 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "quality_imbalanced__s202__llm_single_agent",
+    "strategy": "llm_single_agent",
+    "task_id": "quality_imbalanced",
+    "seed": 202,
+    "run_outcome": "failed_fallback_baseline",
+    "failure_category": "repeated_invalid_decisions",
+    "stop_category": null,
+    "termination_detail": "last error from agent: repeated tool call: compare_trials({\"trial_a\":\"T02\",\"trial_b\":\"T03\"}) was already made (E0014) and its result cannot have changed; choose a different action",
+    "problems": [
+      "run FAILED (repeated_invalid_decisions)",
+      "3 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "quality_imbalanced__s303__llm_single_agent",
+    "strategy": "llm_single_agent",
+    "task_id": "quality_imbalanced",
+    "seed": 303,
+    "run_outcome": "failed_fallback_baseline",
+    "failure_category": "repeated_invalid_decisions",
+    "stop_category": null,
+    "termination_detail": "last error from agent: repeated tool call: compare_trials({\"trial_a\":\"T02\",\"trial_b\":\"T03\"}) was already made (E0014) and its result cannot have changed; choose a different action",
+    "problems": [
+      "run FAILED (repeated_invalid_decisions)",
+      "3 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "quality_imbalanced__s303__llm_multi_agent",
+    "strategy": "llm_multi_agent",
+    "task_id": "quality_imbalanced",
+    "seed": 303,
+    "run_outcome": "completed_baseline_selected",
+    "failure_category": null,
+    "stop_category": "agent_early_stop",
+    "termination_detail": "No further trials will be run due to insufficient improvement.",
+    "problems": [
+      "1 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "credit_g__s101__llm_multi_agent",
+    "strategy": "llm_multi_agent",
+    "task_id": "credit_g",
+    "seed": 101,
+    "run_outcome": "failed_fallback_baseline",
+    "failure_category": "invalid_structured_decision",
+    "stop_category": null,
+    "termination_detail": "Stopping due to unrecoverable failure; T02 is the best supported trial.",
+    "problems": [
+      "run FAILED (unrecoverable_failure)",
+      "1 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "credit_g__s101__llm_single_agent",
+    "strategy": "llm_single_agent",
+    "task_id": "credit_g",
+    "seed": 101,
+    "run_outcome": "failed_fallback_baseline",
+    "failure_category": "repeated_invalid_decisions",
+    "stop_category": null,
+    "termination_detail": "last error from agent: repeated tool call: compare_trials({\"trial_a\":\"T02\",\"trial_b\":\"T03\"}) was already made (E0014) and its result cannot have changed; choose a different action",
+    "problems": [
+      "run FAILED (repeated_invalid_decisions)",
+      "3 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "credit_g__s202__llm_multi_agent",
+    "strategy": "llm_multi_agent",
+    "task_id": "credit_g",
+    "seed": 202,
+    "run_outcome": "failed_fallback_baseline",
+    "failure_category": "invalid_structured_decision",
+    "stop_category": null,
+    "termination_detail": "Stopping due to designer failure; T05 is the highest mean candidate.",
+    "problems": [
+      "run FAILED (unrecoverable_failure)",
+      "1 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "credit_g__s202__llm_single_agent",
+    "strategy": "llm_single_agent",
+    "task_id": "credit_g",
+    "seed": 202,
+    "run_outcome": "failed_fallback_candidate",
+    "failure_category": "repeated_invalid_decisions",
+    "stop_category": null,
+    "termination_detail": "last error from agent: repeated tool call: compare_trials({\"trial_a\":\"T02\",\"trial_b\":\"T03\"}) was already made (E0014) and its result cannot have changed; choose a different action",
+    "problems": [
+      "run FAILED (repeated_invalid_decisions)",
+      "3 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "credit_g__s303__llm_multi_agent",
+    "strategy": "llm_multi_agent",
+    "task_id": "credit_g",
+    "seed": 303,
+    "run_outcome": "failed_fallback_candidate",
+    "failure_category": "repeated_invalid_decisions",
+    "stop_category": null,
+    "termination_detail": "last error from designer: invalid experiment_proposal payload: 1 validation error for ExperimentProposal spec.logistic_regression.alpha Input should be greater than or equal to 0.001 [type=greater_than_equal, input_value=0.0001, input_type=float]",
+    "problems": [
+      "run FAILED (repeated_invalid_decisions)",
+      "3 invalid decision(s)"
+    ]
+  },
+  {
+    "cell_id": "credit_g__s303__llm_single_agent",
+    "strategy": "llm_single_agent",
+    "task_id": "credit_g",
+    "seed": 303,
+    "run_outcome": "failed_fallback_candidate",
+    "failure_category": "repeated_invalid_decisions",
+    "stop_category": null,
+    "termination_detail": "last error from agent: repeated tool call: compare_trials({\"trial_a\":\"T06\",\"trial_b\":\"T04\"}) was already made (E0032) and its result cannot have changed; choose a different action",
+    "problems": [
+      "run FAILED (repeated_invalid_decisions)",
+      "3 invalid decision(s)"
+    ]
+  }
+]

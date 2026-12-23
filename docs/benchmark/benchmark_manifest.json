@@ -1,0 +1,10 @@
+{
+  "benchmark_id": "final-p6-v2",
+  "kind": "full",
+  "fingerprint": "514dd2cdc1980446cba852c93a02c33020bfde3075d2c016cfdb2200bff4e160",
+  "frozen_utc": "2026-12-22T17:42:27+00:00",
+  "selections_locked_sha256": "3cfa3eb985ba90700087af58fa0526a5038ad3abc0c75a6355022868a7af6f39",
+  "selections_locked_utc": "2026-12-23T06:46:56+00:00",
+  "cells": 48,
+  "holdout_revealed": true
+}

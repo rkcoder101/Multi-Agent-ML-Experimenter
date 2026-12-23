@@ -1,0 +1,5 @@
+strategy,planned_runs,outcome_completed_candidate_selected,outcome_completed_baseline_selected,outcome_failed_fallback_baseline,outcome_failed_fallback_candidate,outcome_failed_no_selection,outcome_not_terminal,failure_infrastructure,failure_model_inference,failure_invalid_structured_decision,failure_evidence_validation,failure_repeated_invalid_decisions,failure_budget_exhaustion,failure_timeout,failure_training_failure,failure_orchestration_failure,stop_candidate_budget_used,stop_agent_early_stop,stop_budget_exhaustion,stop_timeout,failed_trials_total,structured_invalid_attempts,evidence_invalid_attempts,inference_failures,resumed_runs
+random_search,12,8,4,0,0,0,0,0,0,0,0,0,0,0,0,0,12,0,0,0,0,,,,0
+scripted_multi_agent,12,5,7,0,0,0,0,0,0,0,0,0,0,0,0,0,0,12,0,0,0,0,0,,0
+llm_single_agent,12,0,0,7,5,0,0,0,0,0,0,12,0,0,0,0,0,0,0,0,0,77,5,0,1
+llm_multi_agent,12,2,1,7,2,0,0,0,1,4,3,1,0,0,0,0,1,1,1,0,0,22,12,1,1

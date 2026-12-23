@@ -61,9 +61,24 @@ class LocalLLMPolicy:
         return self.model_info
 
     # ------------------------------------------------------------------ decide
+    # hooks (the single-agent policy overrides these; llm/single_agent.py)
+    def _situation(self, obs):
+        return situation_for(obs, self.config)
+
+    def _system(self) -> str:
+        return system_prompt(self.role)
+
+    def _prompt_meta(self) -> dict:
+        return {"prompt_version": PROMPT_VERSION, "prompt_hash": prompt_hash(self.role)}
+
+    def _context(self, obs, sit, max_tokens: int):
+        return build_turn_context(
+            obs, sit, max_tokens=max_tokens, folds=self.config.budget.cv_folds
+        )
+
     def decide(self, obs: AgentObservation) -> AgentDecision:
-        sit = situation_for(obs, self.config)
-        system = system_prompt(self.role)
+        sit = self._situation(obs)
+        system = self._system()
         settings = self.provider.settings()
         options = settings.get("options", {})
         num_ctx = self.config.ollama.num_ctx  # the run's config is the single source
@@ -73,8 +88,7 @@ class LocalLLMPolicy:
             "provider": settings.get("provider"),
             "model": settings.get("model"),
             "digest": (self.model_info or {}).get("digest"),
-            "prompt_version": PROMPT_VERSION,
-            "prompt_hash": prompt_hash(self.role),
+            **self._prompt_meta(),
             "schema_version": SCHEMA_VERSION,
             "options": options,
             "keep_alive": settings.get("keep_alive"),
@@ -83,9 +97,7 @@ class LocalLLMPolicy:
             "started_utc": _now(),
         }
         self.last_inference = meta
-        ctx = build_turn_context(  # raises ContextOverflow before any model call
-            obs, sit, max_tokens=max(0, budget), folds=self.config.budget.cv_folds
-        )
+        ctx = self._context(obs, sit, max(0, budget))  # ContextOverflow before any call
         schema = sit.json_schema()
         meta |= {
             "schema_hash": sit.schema_hash(),
@@ -152,7 +164,7 @@ def local_policies(
 
 def preflight(policies: dict) -> dict | None:
     """Run the shared provider's preflight once; returns model info for local policies."""
-    p = policies.get("supervisor")
+    p = policies.get("supervisor") or next(iter(policies.values()), None)
     if getattr(p, "kind", "scripted") != "local":
         return None
     info = p.preflight()

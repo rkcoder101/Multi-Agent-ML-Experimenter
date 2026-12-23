@@ -1,0 +1,439 @@
+{
+  "components": {
+    "benchmark_config": {
+      "analysis": {
+        "bootstrap_resamples": 2000,
+        "bootstrap_seed": 20261219,
+        "practical_tie": 0.01
+      },
+      "benchmark_id": "final-p6-v2",
+      "budget": {
+        "candidate_trials": 6,
+        "cv_folds": 3,
+        "decision_calls": 30,
+        "max_total_tokens": 250000,
+        "repairs_per_decision": 1,
+        "wall_time_seconds": 1800
+      },
+      "holdout_fraction": 0.2,
+      "kind": "full",
+      "model": {
+        "base_url": "http://127.0.0.1:11434",
+        "digest": "845dbda0ea48ed749caafd9e6037047aa19acfcfd82e704d7ca97d631a0b697e",
+        "keep_alive": "10m",
+        "model": "qwen2.5:7b",
+        "num_ctx": 4096,
+        "num_predict": 400,
+        "temperature": 0.0,
+        "timeout_seconds": 120.0,
+        "warmup": true
+      },
+      "order_seed": 20261219,
+      "protocol_doc": "docs/benchmark-protocol.md",
+      "protocol_version": "bench-protocol-v1",
+      "seeds": [
+        101,
+        202,
+        303
+      ],
+      "strategies": [
+        "random_search",
+        "scripted_multi_agent",
+        "llm_single_agent",
+        "llm_multi_agent"
+      ],
+      "tasks": [
+        "linear_mixed",
+        "hastie_nonlinear",
+        "quality_imbalanced",
+        "credit_g"
+      ]
+    },
+    "datasets": {
+      "credit_g": {
+        "sha256": "38b6dbf6fb4b0311a3ffc005730f42623128591fb36473ab3c22d270c0467632",
+        "task_spec_sha256": "b23e5069a5f9693a2c2d859dbacc58003f2a562187c8686ba0477aaf25124523"
+      },
+      "hastie_nonlinear": {
+        "sha256": "321049d46599726b87316a1525fee8e263f3ea11a56bbfcfb0e085709bc09d2b",
+        "task_spec_sha256": "9cf6d10e0c594290191fcba56c87c86496c570ee264a699171fbd8ad76beb1ce"
+      },
+      "linear_mixed": {
+        "sha256": "436e1204c84afa652e5038142478a71684257e1ae1aa9c1b72be4f966cffa341",
+        "task_spec_sha256": "8940905d4c2741ff8bbbc40e87caf7a5f8ce036661e3b208e418628c8b339706"
+      },
+      "quality_imbalanced": {
+        "sha256": "cfe72fcfc2f89c4b3a40e9631d2e2c53d7e17719441d12301d4370a79ef1f2dd",
+        "task_spec_sha256": "960372b13d02aaff4097cdc18bb2ea66695e030effeb1bca91170ef425b5c1a8"
+      }
+    },
+    "evidence_resolution": "result-event-resolution-v1",
+    "library_versions": {
+      "experimentlab": "0.1.0",
+      "numpy": "2.5.5",
+      "pandas": "2.3.3",
+      "pydantic": "2.14.4",
+      "python": "3.12.3",
+      "scikit-learn": "1.10.0",
+      "scipy": "1.18.1",
+      "threadpoolctl": "3.8.0"
+    },
+    "prompts": {
+      "action_schema_version": "p6-schema-v3",
+      "multi_agent": {
+        "hashes": {
+          "auditor": "197aeab0b758a513",
+          "designer": "d0273df339cd8fd0",
+          "reviewer": "1fc7c19a3c98cc44",
+          "supervisor": "616116b85f40fc86"
+        },
+        "version": "p6-v3"
+      },
+      "single_agent": {
+        "hash": "56c9c0aee2519d20",
+        "version": "p6-single-v3"
+      }
+    },
+    "protocol_doc_sha256": "a9fa2b1e6ea73c29bf55e90815e7b21d47059c649d85593fe60c9ba6a03fb958",
+    "reserve_rule": "stage-aware-reserve-v1",
+    "resolved_cell_configs": {
+      "llm_multi_agent": {
+        "budget": {
+          "candidate_trials": 6,
+          "cv_folds": 3,
+          "decision_calls": 30,
+          "invalid_decisions": 3,
+          "max_hops_without_progress": 12,
+          "max_revisions_per_lineage": 2,
+          "repairs_per_decision": 1,
+          "wall_time_seconds": 1800
+        },
+        "dashboard": {
+          "max_active_jobs": 1,
+          "poll_seconds": 2.0,
+          "stale_queue_seconds": 60.0
+        },
+        "data": {
+          "max_categories": 50,
+          "max_columns": 100,
+          "max_encoded_width": 2000,
+          "max_file_mb": 50.0,
+          "max_matrix_mb": 256.0,
+          "max_rows": 100000,
+          "min_minority_count": 20,
+          "min_rows": 50
+        },
+        "mode": "local",
+        "ollama": {
+          "base_url": "http://127.0.0.1:11434",
+          "connect_timeout_seconds": 5.0,
+          "keep_alive": "10m",
+          "max_total_tokens": 250000,
+          "model": "qwen2.5:7b",
+          "num_ctx": 4096,
+          "num_predict": 400,
+          "record_responses": false,
+          "seed": "<cell seed>",
+          "temperature": 0.0,
+          "timeout_seconds": 120.0
+        },
+        "scripted_policy": {
+          "imbalance_share": 0.4,
+          "max_revisions": 2,
+          "min_delta": 0.005,
+          "patience": 2,
+          "var_threshold": 0.03
+        },
+        "seed": "<cell seed>",
+        "selection": {
+          "tolerance": 0.005
+        },
+        "training": {
+          "holdout_fraction": 0.2,
+          "n_jobs": 1
+        }
+      },
+      "llm_single_agent": {
+        "budget": {
+          "candidate_trials": 6,
+          "cv_folds": 3,
+          "decision_calls": 30,
+          "invalid_decisions": 3,
+          "max_hops_without_progress": 12,
+          "max_revisions_per_lineage": 2,
+          "repairs_per_decision": 1,
+          "wall_time_seconds": 1800
+        },
+        "dashboard": {
+          "max_active_jobs": 1,
+          "poll_seconds": 2.0,
+          "stale_queue_seconds": 60.0
+        },
+        "data": {
+          "max_categories": 50,
+          "max_columns": 100,
+          "max_encoded_width": 2000,
+          "max_file_mb": 50.0,
+          "max_matrix_mb": 256.0,
+          "max_rows": 100000,
+          "min_minority_count": 20,
+          "min_rows": 50
+        },
+        "mode": "local",
+        "ollama": {
+          "base_url": "http://127.0.0.1:11434",
+          "connect_timeout_seconds": 5.0,
+          "keep_alive": "10m",
+          "max_total_tokens": 250000,
+          "model": "qwen2.5:7b",
+          "num_ctx": 4096,
+          "num_predict": 400,
+          "record_responses": false,
+          "seed": "<cell seed>",
+          "temperature": 0.0,
+          "timeout_seconds": 120.0
+        },
+        "scripted_policy": {
+          "imbalance_share": 0.4,
+          "max_revisions": 2,
+          "min_delta": 0.005,
+          "patience": 2,
+          "var_threshold": 0.03
+        },
+        "seed": "<cell seed>",
+        "selection": {
+          "tolerance": 0.005
+        },
+        "training": {
+          "holdout_fraction": 0.2,
+          "n_jobs": 1
+        }
+      },
+      "random_search": {
+        "budget": {
+          "candidate_trials": 6,
+          "cv_folds": 3,
+          "decision_calls": 30,
+          "invalid_decisions": 3,
+          "max_hops_without_progress": 12,
+          "max_revisions_per_lineage": 2,
+          "repairs_per_decision": 1,
+          "wall_time_seconds": 1800
+        },
+        "dashboard": {
+          "max_active_jobs": 1,
+          "poll_seconds": 2.0,
+          "stale_queue_seconds": 60.0
+        },
+        "data": {
+          "max_categories": 50,
+          "max_columns": 100,
+          "max_encoded_width": 2000,
+          "max_file_mb": 50.0,
+          "max_matrix_mb": 256.0,
+          "max_rows": 100000,
+          "min_minority_count": 20,
+          "min_rows": 50
+        },
+        "mode": "scripted",
+        "ollama": {
+          "base_url": "http://127.0.0.1:11434",
+          "connect_timeout_seconds": 5.0,
+          "keep_alive": "10m",
+          "max_total_tokens": 250000,
+          "model": "qwen2.5:7b",
+          "num_ctx": 4096,
+          "num_predict": 400,
+          "record_responses": false,
+          "seed": "<cell seed>",
+          "temperature": 0.0,
+          "timeout_seconds": 120.0
+        },
+        "scripted_policy": {
+          "imbalance_share": 0.4,
+          "max_revisions": 2,
+          "min_delta": 0.005,
+          "patience": 2,
+          "var_threshold": 0.03
+        },
+        "seed": "<cell seed>",
+        "selection": {
+          "tolerance": 0.005
+        },
+        "training": {
+          "holdout_fraction": 0.2,
+          "n_jobs": 1
+        }
+      },
+      "scripted_multi_agent": {
+        "budget": {
+          "candidate_trials": 6,
+          "cv_folds": 3,
+          "decision_calls": 30,
+          "invalid_decisions": 3,
+          "max_hops_without_progress": 12,
+          "max_revisions_per_lineage": 2,
+          "repairs_per_decision": 1,
+          "wall_time_seconds": 1800
+        },
+        "dashboard": {
+          "max_active_jobs": 1,
+          "poll_seconds": 2.0,
+          "stale_queue_seconds": 60.0
+        },
+        "data": {
+          "max_categories": 50,
+          "max_columns": 100,
+          "max_encoded_width": 2000,
+          "max_file_mb": 50.0,
+          "max_matrix_mb": 256.0,
+          "max_rows": 100000,
+          "min_minority_count": 20,
+          "min_rows": 50
+        },
+        "mode": "scripted",
+        "ollama": {
+          "base_url": "http://127.0.0.1:11434",
+          "connect_timeout_seconds": 5.0,
+          "keep_alive": "10m",
+          "max_total_tokens": 250000,
+          "model": "qwen2.5:7b",
+          "num_ctx": 4096,
+          "num_predict": 400,
+          "record_responses": false,
+          "seed": "<cell seed>",
+          "temperature": 0.0,
+          "timeout_seconds": 120.0
+        },
+        "scripted_policy": {
+          "imbalance_share": 0.4,
+          "max_revisions": 2,
+          "min_delta": 0.005,
+          "patience": 2,
+          "var_threshold": 0.03
+        },
+        "seed": "<cell seed>",
+        "selection": {
+          "tolerance": 0.005
+        },
+        "training": {
+          "holdout_fraction": 0.2,
+          "n_jobs": 1
+        }
+      }
+    },
+    "scripted_policy": {
+      "thresholds": {
+        "imbalance_share": 0.4,
+        "max_revisions": 2,
+        "min_delta": 0.005,
+        "patience": 2,
+        "var_threshold": 0.03
+      },
+      "version": "scripted-v1"
+    },
+    "search_space": {
+      "baselines": [
+        "majority",
+        "logistic_regression(alpha=1.0)"
+      ],
+      "dimensions": {
+        "logistic_regression": {
+          "alpha": {
+            "high": 1000.0,
+            "kind": "log_float",
+            "low": 0.001
+          },
+          "class_weight": {
+            "kind": "choice",
+            "options": [
+              "balanced",
+              null
+            ]
+          }
+        },
+        "random_forest": {
+          "class_weight": {
+            "kind": "choice",
+            "options": [
+              "balanced",
+              "balanced_subsample",
+              null
+            ]
+          },
+          "max_depth": {
+            "high": 32,
+            "kind": "int",
+            "low": 1
+          },
+          "max_features": {
+            "kind": "choice",
+            "options": [
+              "sqrt",
+              "log2"
+            ]
+          },
+          "min_samples_leaf": {
+            "high": 50,
+            "kind": "log_int",
+            "low": 1
+          },
+          "n_estimators": {
+            "high": 500,
+            "kind": "log_int",
+            "low": 10
+          }
+        }
+      },
+      "families": [
+        "logistic_regression",
+        "random_forest"
+      ],
+      "fixed": {
+        "logistic_regression.max_iter": 1000,
+        "logistic_regression.solver": "lbfgs",
+        "preprocessing": "median imputation + missing indicators; scaling for logistic only; one-hot with infrequent bucket (max_categories); fitted per fold"
+      },
+      "version": "space-v1"
+    },
+    "selection_rule": {
+      "tolerance": 0.005,
+      "version": "selection-v1"
+    },
+    "single_agent_gate": "single-agent-gate-v1",
+    "source_sha256": {
+      "benchmark/analysis.py": "8bdff4e59d2f045ba760b2d437ec0a4976274156ddcbdb4f8ed2f78278772dc3",
+      "benchmark/datasets.py": "de2677f42b7c0ef4551c12fde91bf15d555f56250b5bc1131cdf91f06a382fc7",
+      "benchmark/records.py": "3f2d707900f2f419e3e2d1ea38117657ee74f5efbf2bc3be215c921a7d445b41",
+      "benchmark/runner.py": "b0724a15ab46e5ce14546c1e574700a55f4632f041bcac79bac7497be01e6c05",
+      "data/splits.py": "352bee8121cdef13fb1850f3ac88e4f1d49b004fb87019107f805b0d29a9ab5e",
+      "finalization/metrics.py": "b3ce1d855ce196c79ed0d39fa82a68ebd5e34c7196c03cf517f272b06cda0107",
+      "finalization/service.py": "5d2a389a205433cd4720a70c00cf121599a2378c1812de6acc6734c34238247d",
+      "finalize.py": "0861f9d63739e932e94af0b63f2828bf2adfb0ae7a8a55506d94184628fcb37d",
+      "llm/actions.py": "656ad9e0ed9211fb6cd98495577ba7833ae5a14df3b253375346780e9672bc0f",
+      "llm/client.py": "8787ed530fcc8fcafc3e248a91c71935f8c475ccdc1b6161b6d9e18b6cdb7426",
+      "llm/context.py": "907d6b2ba4f83d7ce01bdf3bbae58884b36c547d019ce016c650ea00223276b1",
+      "llm/policy.py": "0975d323d5fc5b213dba484c221038f8f5982677b9f9a738dd42be22a15b42e7",
+      "llm/prompts.py": "807bc50363416cacd6e535b16a9c74295c4bce15ae37f9eeca0d4f20b612f193",
+      "llm/provider.py": "ab7ed903ea664d340b63cde2591f4b4fe30aad4bac39c4591ba8f76f4d9dc35a",
+      "llm/single_agent.py": "a3f991ebf2eecbdd3dd9b7f88674f26a09044550a439442d1f77a552ace640d7",
+      "orchestration/budget_rules.py": "e3f53987eb8620489260280f2a157f5263ad72863849f56cd8f1321dbba8bad4",
+      "orchestration/engine.py": "3e6f4b92ca60b27eb7874b425467bab9f91d58f902b0e21b17098af994611f86",
+      "orchestration/evidence.py": "ba1fa2832f8f981ed288c021ac6f838ac5d28c35a0ba66767bf32b5a7007f32d",
+      "orchestration/policies.py": "47e59a42d4fb825852ffb076c5df0fd18df8e2b56a7b0fb9d027b21033b0119d",
+      "orchestration/random_search.py": "3f74fc4857a598740e5662e1e56249f746a99d4538ecd5ebcca5a1acdaf13c87",
+      "orchestration/service.py": "4b8a7a98a5445a39c194ea3eebfd9b2a5820b0280056eea053c95026713f4bcc",
+      "orchestration/single_agent.py": "445b013ce191d3e84818e0822fadc5c396239bee703a02d67539101855c31224",
+      "orchestration/tools.py": "5eed456dcd0481a5ef83b48eefb7e27ccc12a3e0e4f467ec5c9e347d19c38635",
+      "orchestration/views.py": "32dad99349725c854f95922317542e4de4123e08b6faed1816d146e29d9a8e22",
+      "search_space.py": "08cf55e50ed4fe866e48426285b293a47fe2e9c56f222e780c8ba6c480fc8584",
+      "selection.py": "c727bf25d7a1face1327d1432e623cfa57c2a68af69a243c6f193c8e003f6a72",
+      "training/candidates.py": "45680b868458eb56813f078061d3f9c1e46d034cb3a5a85a787bed8ecc2b569d",
+      "training/cv.py": "e52f908b2e39a8b375ac198cae07c3b72830fc6a3d1ce3fac6a894d03034f053",
+      "training/features.py": "1fc40dfa6dfb15025ac6a03b6cd47976fcddf871ef0a5a528c9e5acc3a8f8fe0",
+      "training/metrics.py": "3a635e18c8057087f184617f3d7f09f1cf44a5f43ff606982a422bb0645dcffa",
+      "training/pipeline.py": "f8784974c63c75849d7df8f796001ca33cb89c47aaf95598cef130e6ac0439e1"
+    }
+  },
+  "fingerprint": "514dd2cdc1980446cba852c93a02c33020bfde3075d2c016cfdb2200bff4e160"
+}

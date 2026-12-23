@@ -146,6 +146,8 @@ class _Builder:
                     "allocation_remaining",
                     "revision_requests",
                     "escalations",
+                    "decisions_needed_for_next_experiment",
+                    "decisions_needed_to_close",
                 )
                 if k in b
             ),
@@ -277,6 +279,54 @@ class _Builder:
             wins = sum(d > 0 for d in diffs)
             line += f"; per-fold differences {_j(diffs)} (candidate higher in {wins}/{len(diffs)})"
         return line + "."
+
+    def engine_facts(self, level: int, truncated: dict) -> str:
+        """Ranking, engine comparisons and the last results review (supervisor, reviewer).
+
+        Agents cite these ids; they are not asked to restate or recompute the numbers."""
+        v = self.obs.view
+        if "ranking" not in v:
+            return ""
+        lines = []
+        ranking = v.get("ranking") or []
+        if ranking:
+            for r in ranking:
+                self.cite(r["trial_id"])
+            order = " > ".join(r["trial_id"] for r in ranking)
+            nameable = [r["trial_id"] for r in ranking if r.get("may_be_named_best")]
+            lines.append(
+                f"RANKING (engine; eligible trials by mean CV macro F1): {order}. A best_trial "
+                f"claim may name: {', '.join(nameable) or 'none'} (others contradict the "
+                "measured results and are rejected)."
+            )
+        comps = v.get("comparisons") or []
+        keep = comps if level < 2 else comps[-3:]
+        if len(keep) < len(comps):
+            truncated["comparisons_omitted"] = len(comps) - len(keep)
+        if keep:
+            lines.append("COMPARISONS (engine-computed, paired per fold; cite by id):")
+            for c in keep:
+                self.cite(c["comparison_id"], c["trial_a"], c["trial_b"])
+                folds = f" fold_diffs={_j(c['fold_diffs'])}" if c.get("fold_diffs") else ""
+                lines.append(
+                    f"- {c['comparison_id']}: {c['trial_a']} minus {c['trial_b']} "
+                    f"mean_diff={c['mean_diff']:+.4f} {c['trial_a']}_higher_in="
+                    f"{c['wins_a']}/{c['n_folds']} sd={c['std_a']:.4f}/{c['std_b']:.4f}{folds}"
+                )
+        last = v.get("last_review")
+        if last:
+            self.cite(last["event_id"])
+            current = v.get("results_review_current")
+            lines.append(
+                f"LAST RESULTS REVIEW: {last['event_id']} verdict={last['verdict']} "
+                f"best={last['best_trial'] or 'none'}"
+                + (
+                    " (given for exactly the current trials: a new review cannot change it)"
+                    if current
+                    else " (trials have completed since)"
+                )
+            )
+        return "\n".join(lines)
 
     def proposals(self, level: int, truncated: dict) -> str:
         props = self.obs.view.get("proposals")
@@ -439,10 +489,11 @@ def build_turn_context(
     *,
     max_tokens: int,
     folds: int | None = None,
+    builder: type[_Builder] = _Builder,
 ) -> TurnContext:
     """Render the turn message within ``max_tokens`` (estimated), reducing in stages."""
     for level in range(4):
-        b = _Builder(obs, sit, folds)
+        b = builder(obs, sit, folds)
         truncated: dict[str, Any] = {}
         head = [b.header(), b.inbox()]
         body = [
@@ -450,11 +501,17 @@ def build_turn_context(
             b.auditor(level, truncated),
             b.trials(level, truncated),
             b.facts(),
+            b.engine_facts(level, truncated),
             b.proposals(level, truncated),
             b.tool_result(level, truncated),
         ]
         if level == 3:  # last resort: only what is needed to act
-            body = [b.data(level, truncated), b.facts(), b.tool_result(level, truncated)]
+            body = [
+                b.data(level, truncated),
+                b.facts(),
+                b.engine_facts(level, truncated),
+                b.tool_result(level, truncated),
+            ]
             truncated["histories_dropped"] = True
         tail = [b.repair(), b.actions()]
         sit.evidence_ids = list(b.ids)

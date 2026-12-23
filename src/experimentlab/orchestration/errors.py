@@ -41,3 +41,7 @@ class PolicyUnavailable(PolicyError):
 
 class ContextOverflow(PolicyUnavailable):
     """The required context cannot fit the configured window. The run fails."""
+
+
+class OwnershipError(RuntimeError):
+    """Another live process already executes this run; it was not started twice."""

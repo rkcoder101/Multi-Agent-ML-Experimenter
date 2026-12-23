@@ -484,7 +484,11 @@ def test_identical_tool_call_in_the_same_turn_is_rejected(tmp_path, fixture_csv)
         return auto(call)
 
     state, store, _, _ = local_run(tmp_path, fixture_csv, loops)
-    calls = [e for e in store.events(("tool_call",)) if e["payload"]["tool"] == "compare_trials"]
+    calls = [
+        e
+        for e in store.events(("tool_call",))
+        if e["payload"]["tool"] == "compare_trials" and e["actor"] == "supervisor"
+    ]
     assert len(calls) == 1  # executed once
     rejected = [a for a in store.attempts() if a["failure_category"] == "semantic_invalid"]
     assert rejected and "repeated tool call" in rejected[0]["feedback"]
@@ -499,7 +503,7 @@ def test_controlled_corruption_is_rejected_labelled_and_repaired(tmp_path, fixtu
     provider = FakeProvider(AutoModel())
     pols = local_policies(config, provider, corrupt_role="designer")
     csv, spec = fixture_csv
-    state, store = run(tmp_path, config, csv, spec, policies=pols)
+    state, store = run(tmp_path, config, csv, spec, policies=pols, controlled_demo=True)
     designer = [a for a in store.attempts() if a["role"] == "designer"]
     first, repair = designer[0], designer[1]
     assert first["inference"]["fault_injected"].startswith("max_depth")

@@ -66,6 +66,8 @@ class BudgetConfig(_Strict):
     invalid_decisions: int = Field(3, ge=1, le=20, description="Invalid decisions before FAILED.")
     max_hops_without_progress: int = Field(12, ge=4, le=100)
     max_revisions_per_lineage: int = Field(2, ge=0, le=5)
+    # Phase 6: the decision reserve is derived per workflow stage
+    # (orchestration/budget_rules.py); the fixed ``decision_reserve`` key was removed.
 
 
 class ScriptedPolicyConfig(_Strict):
@@ -79,7 +81,34 @@ class ScriptedPolicyConfig(_Strict):
     )
     max_revisions: int = Field(2, ge=0, le=5, description="Revision requests before escalation.")
     imbalance_share: float = Field(0.4, gt=0.0, le=0.5)
-    reserve_decisions: int = Field(7, ge=1, le=50, description="Decisions kept for a final review.")
+
+
+class SelectionConfig(_Strict):
+    """Predeclared model-selection rule (selection.py). Development CV only, never holdout."""
+
+    tolerance: float = Field(
+        0.005,
+        ge=0.0,
+        le=0.1,
+        description="Mean CV macro-F1 gap treated as a tie; inside it the simpler model wins.",
+    )
+
+
+class DashboardConfig(_Strict):
+    """Local dashboard and its background workers (jobs.py). Localhost only."""
+
+    max_active_jobs: int = Field(
+        1, ge=1, le=2, description="Background jobs (runs or finalizations) at the same time."
+    )
+    poll_seconds: float = Field(
+        2.0, ge=1.0, le=10.0, description="Refresh interval while a job is active."
+    )
+    stale_queue_seconds: float = Field(
+        60.0,
+        ge=10.0,
+        le=600.0,
+        description="A queued job whose worker never started is abandoned after this long.",
+    )
 
 
 class DataLimits(_Strict):
@@ -187,12 +216,37 @@ class AppConfig(_Strict):
     training: TrainingConfig = TrainingConfig()
     ollama: OllamaConfig = OllamaConfig()
     scripted_policy: ScriptedPolicyConfig = ScriptedPolicyConfig()
+    selection: SelectionConfig = SelectionConfig()
+    dashboard: DashboardConfig = DashboardConfig()
 
     @model_validator(mode="after")
     def _local_mode_needs_model(self) -> AppConfig:
         if self.mode == "local" and self.ollama.model is None:
             raise ValueError("mode='local' requires ollama.model (e.g. 'qwen2.5:7b')")
         return self
+
+
+# Keys removed in Phase 6. A user config that still has one is refused with this hint; a
+# configuration *stored in an older run database* is migrated by ``migrate_stored_config``.
+REMOVED_KEYS = {
+    ("budget", "decision_reserve"): "the decision reserve is now derived per workflow stage "
+    "(see docs/design.md, stage-aware reserve); delete this key",
+    ("scripted_policy", "reserve_decisions"): "the scripted supervisor now uses the engine's "
+    "stage-aware reserve; delete this key",
+}
+
+
+def migrate_stored_config(raw: dict) -> tuple[dict, list[str]]:
+    """Drop Phase 4-5 keys from a configuration stored in an older run database, so old
+    runs stay readable (report, finalization). Returns the migrated dict and the dropped
+    keys; callers record them. User-supplied files are never migrated silently."""
+    out = {k: dict(v) if isinstance(v, dict) else v for k, v in raw.items()}
+    dropped = []
+    for section, key in REMOVED_KEYS:
+        if isinstance(out.get(section), dict) and key in out[section]:
+            del out[section][key]
+            dropped.append(f"{section}.{key}")
+    return out, dropped
 
 
 def load_config(path: Path | str | None = None) -> AppConfig:
@@ -213,6 +267,13 @@ def load_config(path: Path | str | None = None) -> AppConfig:
 
 
 def validate_config(raw: dict, source: str = "<dict>") -> AppConfig:
+    removed = [
+        f"  - {s}.{k}: {hint}"
+        for (s, k), hint in REMOVED_KEYS.items()
+        if isinstance(raw.get(s), dict) and k in raw[s]
+    ]
+    if removed:
+        raise ConfigError("\n".join([f"invalid configuration in {source}: removed keys", *removed]))
     try:
         return AppConfig.model_validate(raw)
     except ValidationError as exc:

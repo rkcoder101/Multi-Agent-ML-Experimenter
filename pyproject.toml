@@ -12,6 +12,7 @@ dependencies = [
     "pandas>=2.2,<3",
     "pydantic>=2.7,<3",
     "scikit-learn>=1.5,<2",
+    "streamlit>=1.40,<2",
     "threadpoolctl>=3.1",
 ]
 

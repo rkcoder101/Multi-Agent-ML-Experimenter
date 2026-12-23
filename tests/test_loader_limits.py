@@ -29,6 +29,10 @@ def _code(path, limits=LIMITS) -> str:
         ("header_only.csv", b"a,b,y\n", "invalid_csv"),
         ("latin1.csv", "a,y\ncaf\xe9,1\n".encode("latin-1"), "invalid_csv"),
         ("ragged.csv", b"a,b,y\n1,2,0\n1,2,3,4,5\n", "invalid_csv"),
+        # pandas silently turns a uniform extra field into an index: must be rejected
+        ("extra_field.csv", b"a,b,y\n1,2,0,9\n3,4,1,9\n", "invalid_csv"),
+        # pandas silently fills a short row with NaN: must be rejected
+        ("short_row.csv", b"a,b,y\n1,2,0\n3,4\n", "invalid_csv"),
         ("dupe_cols.csv", b"a,a,y\n1,2,0\n", "invalid_csv"),
         ("blank_name.csv", b"a,,y\n1,2,0\n", "invalid_csv"),
         ("data.txt", b"a,y\n1,0\n", "invalid_csv"),

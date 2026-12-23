@@ -1,0 +1,14 @@
+{
+  "python": "3.12.3",
+  "platform": "Linux-6.17.0-35-generic-x86_64-with-glibc2.39",
+  "machine": "x86_64",
+  "processor_count": 12,
+  "packages": {
+    "scikit-learn": "1.10.0",
+    "pandas": "2.3.3",
+    "numpy": "2.5.5",
+    "pydantic": "2.14.4",
+    "streamlit": "1.68.0",
+    "experimentlab": "0.1.0"
+  }
+}

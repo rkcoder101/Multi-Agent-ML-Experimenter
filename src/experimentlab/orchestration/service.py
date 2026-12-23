@@ -94,7 +94,36 @@ def check_policies(config: AppConfig, policies: dict[str, Policy]) -> dict | Non
         ) from None
 
 
+def run_strategy(store: RunStore) -> tuple[str, dict]:
+    """The strategy a run was created with (Phase 6); older runs are multi_agent."""
+    created = store.events(("run_created",))
+    payload = created[0]["payload"] if created else {}
+    return payload.get("strategy") or "multi_agent", payload.get("strategy_detail") or {}
+
+
 def _engine(store, config, data_path, policies=None, **kw) -> Orchestrator:
+    strategy, detail = run_strategy(store)
+    if strategy == "random_search":
+        from experimentlab.orchestration.random_search import RandomSearchOrchestrator
+
+        return RandomSearchOrchestrator(
+            store,
+            {},
+            config=config,
+            data_path=data_path,
+            search_seed=int(detail["search_seed"]),
+            **kw,
+        )
+    if strategy == "single_agent":
+        from experimentlab.orchestration.single_agent import SingleAgentOrchestrator
+
+        return SingleAgentOrchestrator(
+            store,
+            policies if policies is not None else single_agent_policies(config),
+            config=config,
+            data_path=data_path,
+            **kw,
+        )
     return Orchestrator(
         store,
         policies if policies is not None else make_policies(config),
@@ -102,6 +131,18 @@ def _engine(store, config, data_path, policies=None, **kw) -> Orchestrator:
         data_path=data_path,
         **kw,
     )
+
+
+def single_agent_policies(config: AppConfig) -> dict[str, Policy]:
+    """Policies of benchmark strategy C. Local mode: the single-agent LLM policy; scripted
+    mode: the deterministic test policy (never reported as an LLM evaluation)."""
+    if config.mode == "scripted":
+        from experimentlab.orchestration.single_agent import ScriptedSingleAgent
+
+        return {"agent": ScriptedSingleAgent()}
+    from experimentlab.llm.single_agent import single_agent_policy
+
+    return {"agent": single_agent_policy(config)}
 
 
 def _finish(store: RunStore, directory: Path, state: RunState) -> RunState:
@@ -122,13 +163,110 @@ def start_run(
     policies: dict[str, Policy] | None = None,
     max_steps: int | None = None,
     faults: Faults | None = None,
+    controlled_demo: bool = False,
     **engine_kw,
 ) -> tuple[str, RunState]:
+    """Create and execute a run. ``controlled_demo`` must be True to accept policies that
+    inject faults (the CLI's diagnostic ``--corrupt-first-reply``); the dashboard and the
+    ordinary workflow never set it."""
+    run_id, store, policies = _create(
+        data_path,
+        task_path,
+        config,
+        run_id=run_id,
+        policies=policies,
+        controlled_demo=controlled_demo,
+    )
+    engine = _engine(store, config, data_path, policies, faults=faults, **engine_kw)
+    return run_id, _finish(store, run_dir(config, run_id), engine.run(max_steps))
+
+
+def start_strategy_run(
+    strategy: str,
+    data_path: Path | str,
+    task_path: Path | str,
+    config: AppConfig,
+    *,
+    run_id: str | None = None,
+    policies: dict[str, Policy] | None = None,
+    search_seed: int | None = None,
+    max_steps: int | None = None,
+    **engine_kw,
+) -> tuple[str, RunState]:
+    """Create and execute a run of any strategy: ``multi_agent`` (the production workflow,
+    scripted or local), ``single_agent`` or ``random_search`` (Phase 6 benchmark
+    strategies). All share the store, training tool, selection and finalization."""
+    if strategy not in ("multi_agent", "single_agent", "random_search"):
+        raise RunError(f"unknown strategy {strategy!r}")
+    detail = {"search_seed": search_seed} if strategy == "random_search" else {}
+    if strategy == "random_search" and search_seed is None:
+        raise RunError("random search needs a search seed")
+    run_id, store, policies = _create(
+        data_path,
+        task_path,
+        config,
+        run_id=run_id,
+        policies=policies,
+        strategy=strategy,
+        strategy_detail=detail,
+    )
+    engine = _engine(store, config, data_path, policies, **engine_kw)
+    return run_id, _finish(store, run_dir(config, run_id), engine.run(max_steps))
+
+
+def create_run(
+    data_path: Path | str,
+    task_path: Path | str,
+    config: AppConfig,
+    *,
+    run_id: str | None = None,
+) -> str:
+    """Create a run (status CREATED) without executing it. The dashboard creates runs this
+    way and hands execution to a background worker, which calls ``resume_run``. Data,
+    limits, the task spec and (local mode) the model are checked here, synchronously."""
+    run_id, _, _ = _create(data_path, task_path, config, run_id=run_id)
+    return run_id
+
+
+def _create(
+    data_path,
+    task_path,
+    config: AppConfig,
+    *,
+    run_id=None,
+    policies=None,
+    controlled_demo=False,
+    strategy: str = "multi_agent",
+    strategy_detail: dict | None = None,
+) -> tuple[str, RunStore, dict[str, Policy]]:
+    if (
+        policies is not None
+        and not controlled_demo
+        and any(
+            getattr(getattr(p, "provider", None), "controlled_fault", False)
+            for p in policies.values()
+        )
+    ):
+        raise RunError(
+            "fault-injecting policies are a controlled diagnostic only; refusing to start an "
+            "ordinary run with them"
+        )
     spec = load_task_spec(task_path)
     ds = load_csv(data_path, config.data)  # fingerprint + limits before anything is created
     if policies is None:
-        policies = make_policies(config)
-    model_info = check_policies(config, policies)  # local mode: model must be usable now
+        policies = (
+            {}
+            if strategy == "random_search"
+            else single_agent_policies(config)
+            if strategy == "single_agent"
+            else make_policies(config)
+        )
+    if strategy == "random_search":
+        if config.mode != "scripted" or policies:
+            raise RunError("random search uses no policies and runs in scripted (no-LLM) mode")
+        model_info = None
+    else:
+        model_info = check_policies(config, policies)  # local mode: model must be usable now
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     run_id = run_id or f"{stamp}-{spec.dataset_name}-{ds.fingerprint[:8]}"
     directory = run_dir(config, run_id)
@@ -174,12 +312,13 @@ def start_run(
                 "dataset_sha256": ds.fingerprint,
                 "config_sha256": _sha(cfg),
                 "policies": {r: getattr(p, "name", "?") for r, p in policies.items()},
+                "strategy": strategy,
+                "strategy_detail": strategy_detail or {},
             },
             budget=state.budget,
         )
     _write_spec_file(directory, 1, spec)
-    engine = _engine(store, config, data_path, policies, faults=faults, **engine_kw)
-    return run_id, _finish(store, directory, engine.run(max_steps))
+    return run_id, store, policies
 
 
 # ============================================================================ resume
@@ -189,7 +328,10 @@ def stored_config(store: RunStore) -> AppConfig:
     row = store.run_row()
     if _sha(row["config_json"]) != row["config_sha256"]:
         raise RunError("stored configuration does not match its hash; refusing to resume")
-    return AppConfig.model_validate(json.loads(row["config_json"]))
+    from experimentlab.config import migrate_stored_config
+
+    raw, _dropped = migrate_stored_config(json.loads(row["config_json"]))
+    return AppConfig.model_validate(raw)
 
 
 def resume_run(
@@ -203,6 +345,10 @@ def resume_run(
 ) -> RunState:
     store = open_store(config, run_id)
     state = store.load_state()
+    if store.finalization() is not None:
+        raise RunError(
+            f"run {run_id} has a finalization record; no further experiments may run on it"
+        )
     if RunStatus(state.status) in TERMINAL:
         raise RunError(f"run {run_id} already ended: {state.status} ({state.termination_reason})")
     if state.status == RunStatus.WAITING_FOR_HUMAN:
@@ -221,9 +367,17 @@ def resume_run(
         raise RunError(f"library versions changed since the run started: {changed}")
     run_config = stored_config(store)
     run_config = run_config.model_copy(update={"runs_dir": config.runs_dir})
-    if policies is None:
-        policies = make_policies(run_config)  # the run's own mode; never switched on resume
-    check_policies(run_config, policies)
+    strategy, _detail = run_strategy(store)
+    if policies is None:  # the run's own mode and strategy; never switched on resume
+        policies = (
+            single_agent_policies(run_config)
+            if strategy == "single_agent"
+            else {}
+            if strategy == "random_search"
+            else make_policies(run_config)
+        )
+    if strategy != "random_search":
+        check_policies(run_config, policies)
     try:
         engine = _engine(store, run_config, row["data_path"], policies, faults=faults, **engine_kw)
         result = engine.run(max_steps)
@@ -396,6 +550,7 @@ def run_status(config: AppConfig, run_id: str) -> dict:
         },
         "stale_trials": sum(bool(t["stale"]) for t in trials),
         "open_questions": len(store.human_requests("open")),
+        "finalization": (store.finalization() or {}).get("status"),
     }
 
 

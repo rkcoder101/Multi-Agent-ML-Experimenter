@@ -78,7 +78,13 @@ def test_views_are_role_specific(tmp_path, config, fixture_csv):
     run(tmp_path, config, csv, spec, policies=recorders)
     keys = {r: set().union(*(o.view for o in rec.seen)) for r, rec in recorders.items()}
     common = {"objective", "task_spec_version", "data_ready"}
-    assert keys["supervisor"] == common | {"audit_clear", "open_human_requests", "trials"}
+    facts = {
+        "ranking",
+        "comparisons",
+        "last_review",
+        "results_review_current",
+    }  # engine-computed (Phase 5)
+    assert keys["supervisor"] == common | {"audit_clear", "open_human_requests", "trials"} | facts
     assert keys["auditor"] == common | {
         "eligibility",
         "declared_exclusions",
@@ -97,7 +103,7 @@ def test_views_are_role_specific(tmp_path, config, fixture_csv):
         "trials",
         "proposals",
     }
-    assert keys["reviewer"] == common | {"trials", "proposals"}
+    assert keys["reviewer"] == common | {"trials", "proposals"} | facts
     # only the auditor ever sees column names
     features = [c for c in make_fixture(42, 50).columns if c != spec.target_column]
     for role in ("supervisor", "designer", "reviewer"):
@@ -106,6 +112,8 @@ def test_views_are_role_specific(tmp_path, config, fixture_csv):
     # the supervisor sees summaries, not per-fold scores
     sup_trials = [t for o in recorders["supervisor"].seen for t in o.view["trials"]]
     assert sup_trials and all("fold_macro_f1" not in t for t in sup_trials)
+    sup_comps = [c for o in recorders["supervisor"].seen for c in o.view["comparisons"]]
+    assert all("fold_diffs" not in c for c in sup_comps)
     # each policy saw only its own private memory
     for role, rec in recorders.items():
         others = {"scanned_version"} if role != "auditor" else {"final_review"}

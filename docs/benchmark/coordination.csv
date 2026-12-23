@@ -1,0 +1,5 @@
+strategy,runs,decision_calls_total,inference_calls_total,first_attempt_valid,first_attempt_valid_rate,repairs_succeeded,repair_success_rate,invalid_decisions_total,structured_invalid_attempts,evidence_invalid_attempts,evidence_citations_resolved,evidence_citations_not_resolved,inference_failures,agent_handoffs_total,reviewer_reviews_total,reviewer_approvals_total,reviewer_revision_requests_total,reviewer_rejections_total,results_reviews_total,revised_proposals_total,successful_revisions_total,experiment_changes_after_feedback_total
+random_search,12,,,,,,,,,,,,,,,,,,,,,
+scripted_multi_agent,12,198,,198/198,1.0,,,0,0,0,21,0,,128,40,34,6,0,12,6,6,7
+llm_single_agent,12,154,154,62/108,0.5741,10/46,0.2174,36,77,5,5,0,0,,,,,,,,,
+llm_multi_agent,12,214,214,173/194,0.8918,6/20,0.3,14,22,12,0,0,1,108,33,33,0,0,1,0,0,0

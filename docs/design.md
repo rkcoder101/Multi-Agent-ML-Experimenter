@@ -457,3 +457,219 @@ tokens, mean/median latency and tool success.
 | p4-v2 | engine-computed comparison line (best candidate vs logistic baseline: difference, larger fold sd, per-fold differences) | supervisor stated 0.6603 > 0.6616 when stopping |
 | p4-v3 | "mention only ids you were shown"; `insufficient_improvement` stop only after a `review_result` | designer named a not-yet-existing "T03"; supervisor stopped twice after one candidate without review (`phase4-C-churn`) |
 | p4-v4 | turn message says a shown comparison is already done; engine rejects identical tool calls within a turn | supervisor repeated `compare_trials(T03,T02)` six times (`phase4-C2-churn`) |
+
+## 13. Phase 5: review corrections, final selection, export and dashboard (implemented)
+
+### Phase 4 review corrections (engine-enforced for every policy)
+
+| Item | Rule (orchestration/evidence.py) | Enforced where |
+| --- | --- | --- |
+| A. Approval needs evidence | hypothesis ≥ 6 words and not a copy of the rationale; `tests` (what it tests) ≥ 4 words; a reason ≥ 4 words; cites the proposal and, once trials exist, a completed eligible trial plus the `builds_on` trial. Rejection rate is not forced. | engine, before any reservation |
+| A. Results review needs evidence | `comparison_id` of a current `compare_trials` result covering a candidate; `best_trial` cited; `high_variance` needs a requested change; `continue` needs candidate budget | engine |
+| A. Stop needs evidence | valid category; `insufficient_improvement` cites a review; `reviewer_recommended_stop` cites it; `decision_budget_exhausted` only when remaining < `budget.decision_reserve` | engine |
+| B. Engine facts are authoritative | `best_trial` claims checked by `selection.claim_problem` (ineligible, dominated, or worse than the leader by more than the larger fold sd); `run_terminated` stores the agent claim **and** `engine_selection`; agent text is labelled unverified in reports | engine, selection.py |
+| C. No repeated review of unchanged evidence | `evidence_state` = feature plan + sorted eligible trial ids; a second review request for the same state is rejected with feedback naming the earlier review (counts as feedback, not as a run-ending failure); allowed again once a trial completes | engine; the LLM menu also hides the option |
+| E. Fault injection is diagnostic only | `start_run(controlled_demo=False)` refuses fault-injecting providers; only the CLI flag sets it; the dashboard has no such option | service |
+
+### Final selection (selection.py, rule `selection-v1`)
+
+1. Eligible: completed, not stale, current feature plan, and dataset fingerprint, split,
+   seed, fold count and library versions equal to the run's (via the trial key).
+   Failed, interrupted, reserved, invalidated and incompatible trials are listed with a reason.
+2. Rank by mean development-CV macro F1.
+3. Trials within `selection.tolerance` (0.005) of the top form a tie band; inside it the
+   simplest wins (majority < logistic (more regularisation is simpler) < random forest
+   (shallower, larger leaves, fewer trees)), then the lower fold sd, then the lower trial id.
+4. Baselines compete normally; the logistic baseline is therefore the fallback whenever no
+   candidate beats it by more than the tolerance. A majority-baseline win is flagged.
+5. The agents' recommendation is recorded next to the selection, never used by it.
+The function has no holdout input (tested by signature and by a mutation check).
+
+### Finalization (finalization/service.py)
+
+States: `in_progress → selection_locked → evaluated → finalized`, or `failed` (stage and
+error kept). Only for a terminal run, only with `--confirm`.
+
+| Guarantee | Mechanism |
+| --- | --- |
+| Selection fixed before the holdout | selection JSON and SHA-256 committed first; the vault's `evaluate_locked` needs a `SelectionLock` whose hash matches the persisted one |
+| Development rows only for the refit | `_Sealed` rebuilds dev/vault from the stored spec, data hash, split and plan (each verified) |
+| One persisted holdout evaluation | `holdout_evaluations_started` committed before scoring, `completed` after the metrics; a crash between the two causes a counted re-evaluation on recovery (at-least-once execution, at-most-once persisted result; not exactly-once) |
+| Idempotent | a finalized run returns its stored result after verifying the bundle; nothing is refit or scored |
+| Concurrency | per-process lock + owner token (pid and start time) claimed in a write transaction |
+| Recovery | explicit `--recover`; resumes from the recorded stage, reuses the locked selection; tested for crashes at every stage and after publish |
+| Atomic export | files written and fsynced into `.artifacts.tmp-*`, round-trip check (reloaded predictions identical, probability difference ≤ 1e-12), then one `rename` to `artifacts/`; the manifest hash is stored in the run database |
+| No feedback to agents | holdout metrics exist only in the finalization table and the bundle, never in events; resume refuses a run with a finalization record |
+
+### Prediction (predict.py)
+
+Loads only `runs/<id>/artifacts/model.joblib` of a finalized run, after symlink, location
+and hash checks against the manifest and the database. The hash checks detect changes
+relative to a trusted, app-written manifest; they do not make an untrusted pickle safe
+(a crafted bundle can ship a matching manifest). Safety rests on loading only bundles the
+app generated itself. Input columns are selected by name
+(any order); missing required columns and non-numeric values in numeric columns are
+rejected with every problem listed; missing values and unseen categories are accepted;
+the target and other extra columns are ignored and reported; rows keep their order;
+output has the original labels and one probability column per class. Nothing is refit.
+CSV rows with a different number of fields than the header are rejected in both the
+training loader and the prediction reader (pandas would silently shift or truncate them).
+
+### Dashboard and background workers (ui/, jobs.py)
+
+```
+browser ──HTTP/WebSocket (127.0.0.1)──> Streamlit pages (ui/pages.py)
+                                          │  reads: RunStore (SQLite, WAL)
+                                          │  writes: create_run, answer_request, pause/cancel flags
+                                          └─ jobs.submit ──> runs/.jobs.sqlite (BEGIN IMMEDIATE)
+                                                               └─ Popen(start_new_session) experimentlab worker J
+                                                                    └─ resume_run / finalize_run (same services as CLI)
+```
+
+Duplicate protection: unique request id per click (kept in the session), one active job
+per run and `max_active_jobs` overall (checked and inserted in one write transaction),
+run owner token in the engine, trial reservations. A running job whose owner process is
+dead, or a queued job never started within `stale_queue_seconds`, is marked `abandoned`;
+the run continues with a new job. Polling uses `st.fragment(run_every=poll_seconds)` only
+while a job is active, and one full rerun when it ends. Uploads go to
+`runs/.uploads/<sha256[:16]>/<sanitised>.csv` with the CSV size limit; the user never
+supplies a path. Server flags: `127.0.0.1`, headless, usage statistics off, no file
+watcher, XSRF on, upload limit = `data.max_file_mb`, light neutral theme with one accent.
+Charts use one accent hue for the item in focus and grey for the rest (validated against
+the white surface), a single y-scale and tooltips, and every chart has a table beside it.
+
+### Ollama limitations (item D)
+
+Ollama 0.13.5 with `qwen2.5:7b` (Q4_K_M, digest `845dbda0…`) is kept; nothing was upgraded
+or downloaded. This version does not support `OLLAMA_NO_CLOUD`, so cloud features are not
+disabled by that setting; ExperimentLab itself only talks to a loopback URL, refuses
+redirects and remote hosts, and sends opaque column ids and aggregates only. Offline
+isolation of the Ollama server was **not** verified (no network-off test was run).
+
+## 14. Phase 6: strategies and benchmark (implemented)
+
+### Decision reserve (Phase 5 review item A, `budget_rules.py`, `stage-aware-reserve-v1`)
+
+The fixed percentage reserve (`decision_reserve`, `reserve_decisions`) is gone; old configs
+are refused with a named error, and stored configs of old runs are migrated on load
+(`migrate_stored_config`). The reserve is now derived from the workflow, after the current
+decision:
+
+| Workflow | next experiment | reviewed close |
+|---|---|---|
+| multi-agent | 3 (delegate, propose, approve) | 3 (delegate review, review, stop), +1 if no paired comparison of a candidate exists |
+| single agent | 1 | 1, +1 if no comparison yet |
+
+Stop-reason rules:
+
+- `decision_budget_exhausted` only when 0 remain.
+- `insufficient_decision_budget` when 0 < remaining < next experiment + close.
+- Delegating a design cycle is refused below the cycle's physical minimum.
+- Every termination records `{total, consumed, remaining, required_reserve, workflow, rule}`.
+
+Observed on the churn fixture (scripted), with a cap of 10, 14 and 18 decisions:
+
+| Cap | Stop reason | Decisions used | Candidates |
+|---|---|---|---|
+| 10 | exhausted | 10/10 | 1 |
+| 14 | insufficient | 13/14 | 2 |
+| 18 | reviewer stop | 16/18 | 3 |
+
+### Strategies (same engine, store, trainer, selection, finalization)
+
+```
+                 ┌──────────── Orchestrator (engine.py) ────────────┐
+ run_created ──► │ observe → decide → validate → act; budgets; store │
+ {strategy}      └──────┬──────────────────┬──────────────────┬──────┘
+                        │                  │                  │
+    multi_agent (B, D)  │   single_agent (C)│   random_search (A)
+    4 roles, reviewer   │   1 role "agent", │   no decisions: engine
+    (production, as in  │   gate G1–G5      │   trains random_sequence
+    Phases 3–5)         │   replaces review │   (seeded, unique specs)
+```
+
+- `RandomSearchOrchestrator`: scan, then baselines, then the first unused specs of
+  `search_space.random_sequence(seed)`. Interrupted specs are retried and completed ones are
+  never retrained.
+- `SingleAgentOrchestrator`: the combined view of the data, audit, results and budget, and
+  all tools. Its own proposals pass the deterministic gate (G1 audit, G2 budget, G3 bounds,
+  G4 novelty, G5 evidence and hypothesis), then are trained. The stop must be literally true.
+- `start_strategy_run` and `resume_run` dispatch on the stored `strategy`. Scripted
+  `ScriptedSingleAgent` exists for tests only and is not a benchmark strategy.
+
+### Result-event evidence resolution (review decision A, `result-event-resolution-v1`)
+
+Pilot v3 showed D's reviewer citing the engine event that reported a trial's result
+(`E0007`) instead of the trial (`T02`); the approval rule needs a trial, so a correct
+approval was refused. The base `Orchestrator._validate` now resolves such citations before
+the role-specific checks (`_validate_decision`), for every strategy:
+
+```
+decision.evidence ──► existence check (every id exists in this run)
+        │
+        ▼
+resolve_result_citations(store, evidence, eligible trial ids, ids visible to this agent)
+  E… is an engine baseline_result / tool_result event
+  └─ exactly one trial has finished_event_id = E…, and the payload names the same trial
+  └─ the trial is completed, not stale, and eligible under the current feature plan
+  └─ E… appeared in the observation built for this decision
+        │ yes: add T… to the ids the rules check      no: leave it as an event citation
+        ▼
+evidence rules (check_approval, check_review_result, gate G5, stop checks)
+        │
+        ▼
+event payload keeps the original citation plus "evidence_resolution":
+  [{"cited": "E0007", "resolved_to": "T02"}] or [{"cited": …, "not_resolved": reason}]
+```
+
+Nothing is removed from the citation and no rule is relaxed. A decision that needed a trial
+and cited only an unresolvable event is still rejected, and the rejection names each refused
+event and why. Tests: `tests/test_phase6_evidence_resolution.py` (unit cases for ambiguous,
+inconsistent, stale, failed, ineligible, unseen, fabricated and non-result events, plus
+mocked end-to-end runs for D and C).
+
+### Reporting views (review of the interim report)
+
+`analysis.py` classifies every cell: `run_outcome` (completed with a candidate or a
+baseline selected; failed with a fallback baseline or candidate; failed with no selection;
+not terminal), one primary `failure_category` for runs that did not complete (protocol §9),
+and a `stop_category` for completed runs. Predictive summaries and paired comparisons use
+completed runs only; failed runs' fallback selections appear only in a labelled
+fallback-inclusive table. `records.py` adds rejection classes per run (structured, evidence,
+other semantic, unauthorized, inference), inference calls and failures, and resolved or
+refused result-event citations.
+
+### Benchmark package (`benchmark/`)
+
+| Module | Role |
+|---|---|
+| `datasets.py` | pilot and final task generators and specs, `materialize` (idempotent, hashed) |
+| `protocol.py` | `BenchmarkConfig` (TOML), per-cell `AppConfig`, fingerprint components |
+| `runner.py` | plan/freeze, counterbalanced cell order, one child process per cell, resume, `lock_selection` per cell, manifest-then-batch `finalize` |
+| `records.py` | development, selection and holdout records from a run DB (n/a ≠ 0, rates with denominators) |
+| `analysis.py` | run outcomes, failure and stop categories, aggregates (all, per task, per seed), predictive and fallback-inclusive views, paired differences, win/tie/loss, coordination statistics |
+| `charts.py` | six SVG charts, fixed colour + shape per strategy |
+| `report.py` | rebuilds every artifact from persisted records |
+| `integrity.py` | `benchmark verify`: matrix, frozen fingerprint, terminal cells, paired splits, equal budgets, holdout sealed during development, selection manifest, holdout scored once (outside the fingerprint, so it can be run on a frozen benchmark) |
+
+Holdout timeline of a benchmark:
+
+1. Each cell is developed and its CV selection locked.
+2. All cells are closed.
+3. The selection manifest hash is committed.
+4. Each holdout is scored once.
+5. Paired comparisons are computed in the vault from stored predictions.
+
+Holdout values exist only after step 4.
+
+The final benchmark `final-p6-v2` used a decision cap of 30 (review decision B); the project
+default for ordinary runs stays at 24. Results and integrity evidence are in
+[benchmark-results.md](benchmark-results.md).
+
+### Finalization additions
+
+- `lock_selection` locks the selection only. A `selection_locked` run continues to the
+  holdout stage on the next `finalize_run` without `--recover`.
+- Schema v4 stores the holdout predictions, row ids and hash.
+- `FinalizationService.paired_difference` computes the paired bootstrap of a macro-F1
+  difference inside the vault, so labels never leave it.

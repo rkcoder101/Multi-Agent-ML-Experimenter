@@ -89,8 +89,21 @@ def test_pause_resume_matches_uninterrupted_run(tmp_path, config, fixture_csv):
             break
     assert state.status == "COMPLETED"
     assert _comparable(full)[1] == _comparable(part)[1]
-    agent_msgs = lambda s: [  # noqa: E731
-        (e["actor"], e["message_type"], e["payload"]) for e in s.events(("message",))
+    agent_msgs = lambda s: [  # noqa: E731  (event ids shift with pause events: drop them)
+        (
+            e["actor"],
+            e["message_type"],
+            {
+                k: (
+                    [r.get("resolved_to") or r.get("not_resolved") for r in v]
+                    if k == "evidence_resolution"  # cited event ids shift too
+                    else v
+                )
+                for k, v in e["payload"].items()
+                if k != "comparison_id"
+            },
+        )
+        for e in s.events(("message",))
     ]
     assert agent_msgs(full) == agent_msgs(part)
     assert_log_consistent(part)
